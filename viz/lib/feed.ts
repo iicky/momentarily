@@ -471,3 +471,16 @@ export function fmtRiders(riders: number): string {
 // so all render sites stay in sync.
 export const CROWDING_ASSUMPTION =
   "Modelled estimate, not observed: the platform's assumed share of its complex's usual entry rate for the hour, times minutes since a train last cleared it. No one is counting riders.";
+
+// Whether a disrupted line is disrupted only by a plain delay alert (Delays /
+// Some Delays / Slow Speeds), with no Severe Delays among its active alerts. The
+// published condition reads such a line disrupted, but the recovery estimate is
+// fitted on severe incidents only, so there is simply no estimate for it — not
+// one we checked and withheld. Suspensions publish `suspended`, so a disrupted
+// line with no Severe Delays alert is a plain-delay line.
+export function isPlainDelayOnly(snap: Snapshot, r: RouteStatus): boolean {
+  if (r.condition !== "disrupted") return false;
+  return !r.alerts.some(
+    (id) => snap.alerts?.find((x) => x.id === id)?.alert_type === "Severe Delays",
+  );
+}

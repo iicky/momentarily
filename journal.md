@@ -11805,3 +11805,32 @@ not show as missed detections. The fix:
   in the window (`rule_versions`).
 - A test covers a window straddling the change: a rule-1 Delays episode is not
   a truth episode, a rule-2 one is, and severe episodes count under both.
+
+## 2026-11-29 plain-delay-review-fixes
+
+origin: agent
+
+These are review fixes on top of the plain-delay rule. The rule itself is
+unchanged.
+
+- Rider-facing copy: the line drawer told riders on every withheld card that
+  "our recovery times did not hold up when we checked them". A card disrupted
+  only by a plain delay never had an estimate, because the climatology covers
+  severe incidents only. Those cards now say there is no estimate for ordinary
+  delays. The old wording stays on the cards where it is true.
+- Grading took the rule per five-minute bucket as the maximum across every
+  route and run. A rule-1 row that shared a bucket with a rule-2 row across
+  the deploy was therefore graded as rule 2. The rule is now read per
+  route-tick. Where one route-tick holds rows of both rules, the rule of the
+  not-normal row the model episode reads applies; otherwise the lower rule
+  applies.
+- Escalation source: the `!= "alerts"` filter kept post-cutover
+  `schedule`/`unknown` rows. A test confirms the failure: a window of alerts
+  rows plus one line's not_scheduled/unknown rows chose the archive as its
+  source, and its not_scheduled run would have counted as an escalation. The
+  source now keeps only rows before the first alerts-sourced row.
+- The Worker's two alert clocks now advance in one function, and multi-tick
+  tests cover three cases. Delays -> Severe Delays keeps the badge onset while
+  the climatology times from the severe onset. Severe clearing under a
+  standing plain delay stops the climatology. Plain delays alone never serve
+  it.

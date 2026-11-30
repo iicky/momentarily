@@ -40,7 +40,7 @@
  */
 
 import type { AlphaState, RouteRoll } from './alpha';
-import { alertConditionOnset, alertConditionTypeAtOnset, publishedClock, readAlphaState, reseedForNewParams, severeClock, writeAlphaState } from './alpha';
+import { advanceAlertClocks, readAlphaState, reseedForNewParams, writeAlphaState } from './alpha';
 import type { WriteFailureCounts } from './archive';
 import {
   archiveAlertsLiveness,
@@ -1079,26 +1079,16 @@ export async function runMinute(
           routeSnap?.is_not_scheduled ?? false,
           alertsFeedUsable,
         );
-      const primaryAlertType = routeSnap?.primary_alert_type ?? null;
-      const prevPublished = publishedClock(prevRoll);
-      const prevSevere = severeClock(prevRoll);
-
       newAlphaState.routes[routeId] = {
         filter: result.state,
         published: result.published,
         alert_type_at_entry: alertTypeAtEntry,
-        published_condition: publishedCondition,
-        condition_entered_at: alertConditionOnset(
-          prevPublished,
+        ...advanceAlertClocks(
+          prevRoll,
           publishedCondition,
-          observedAt,
-        ),
-        severe_condition: severeCondition,
-        severe_entered_at: alertConditionOnset(prevSevere, severeCondition, observedAt),
-        severe_alert_type_at_entry: alertConditionTypeAtOnset(
-          prevSevere,
           severeCondition,
-          primaryAlertType,
+          routeSnap?.primary_alert_type ?? null,
+          observedAt,
         ),
       };
     }

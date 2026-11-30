@@ -19,7 +19,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -33,7 +33,6 @@ import numpy as np
 
 from momentarily.mapping import (
     CANONICAL_SEVERITY_FLOOR,
-    PUBLISHED_RULE_VERSION,
     TRUTH_VERSION,
     category_for_label,
     coarse_status,
@@ -87,7 +86,7 @@ from training.recovery_baseline import (
     load_truth_observations,
     mta_truth,
     published_mta_truth,
-    published_rule_by_tick,
+    published_rule_by_route_tick,
 )
 from training.reliability import direction_reliability, segment_reliability
 from training.scorecard import dwell_lookup_from_params, episode_scorecard
@@ -390,6 +389,30 @@ def plot_changepoint_alignment(deltas: list[float | None], out: Path) -> None:
     fig.tight_layout()
     fig.savefig(out, dpi=130)
     plt.close(fig)
+
+
+def escalation_published_map(
+    predictions: Sequence[PredictionRecord],
+) -> dict[tuple[str, int], str]:
+    """(route, tick) -> published condition, from the movement era only: the
+    escalation arm's archived movement source.
+
+    Since the 2026-09-14 retirement the published condition is the alert read,
+    so no row from then on is a movement call — not the 'alerts' rows, and not
+    the 'schedule'/'unknown' rows beside them either. Filtering on
+    condition_source != 'alerts' alone kept those: a post-cutover window would
+    then be all not_scheduled/unknown, its not_scheduled runs (not-normal to
+    extract_episodes) would pass select_escalation_source's usability check and
+    be scored as movement escalations. So the cut is by time: every row before
+    the first alerts-sourced row."""
+    cutover = min(
+        (p.ts for p in predictions if p.condition_source == "alerts"), default=None
+    )
+    return {
+        (p.route, snap_tick(p.ts)): p.published_condition
+        for p in predictions
+        if p.published_condition is not None and (cutover is None or p.ts < cutover)
+    }
 
 
 def select_escalation_source(
@@ -732,7 +755,7 @@ def main(argv: Iterable[str] | None = None) -> int:
     # deliberately did not show as misses. Same masked observations, so the
     # truths differ only by rule.
     published_episodes = extract_episodes(
-        published_mta_truth(truth_obs, published_rule_by_tick(preds)),
+        published_mta_truth(truth_obs, published_rule_by_route_tick(preds)),
         episode_types,
         window_start=window_start,
         window_end=window_end,
@@ -812,18 +835,12 @@ def main(argv: Iterable[str] | None = None) -> int:
     # disrupted arm IS the vehicle feed), so score it temporally — how often a
     # movement escalation is later confirmed by an alert catching up. Source is
     # chosen by select_escalation_source (published archive when usable, else the
-    # offline recompute). Only movement-era published rows are a movement source:
-    # since 2026-09-14 the published condition is the alert read itself (plain
-    # delays included), so an alerts-sourced row is not a movement escalation and
-    # would score the alert feed against itself. "alerts read normal" uses the
-    # canonical severe-only truth, matching the graduation target — the breadth
-    # truth flags ~all ticks, so a movement escalation could never land in an
+    # offline recompute). Only movement-era published rows are a movement source
+    # (escalation_published_map). "alerts read normal" uses the canonical
+    # severe-only truth, matching the graduation target — the breadth truth
+    # flags ~all ticks, so a movement escalation could never land in an
     # alert-silent window.
-    published_map: dict[tuple[str, int], str] = {
-        (p.route, snap_tick(p.ts)): p.published_condition
-        for p in preds
-        if p.published_condition is not None and p.condition_source != "alerts"
-    }
+    published_map = escalation_published_map(preds)
     window_ticks = set(
         range(snap_tick(window_start), snap_tick(window_end) + 1, TICK_SECONDS)
     )
@@ -880,6 +897,7 @@ def main(argv: Iterable[str] | None = None) -> int:
 
     matched = [d for d in deltas if d is not None]
     abs_sorted = sorted(abs(d) for d in matched)
+    published_rules = sorted({p.published_rule or 1 for p in preds})
     summary = {
         "generated_at": int(datetime.now(UTC).timestamp()),
         "truth_version": TRUTH_VERSION,
@@ -891,9 +909,11 @@ def main(argv: Iterable[str] | None = None) -> int:
                 "canonical truth grades disrupted only at severity tier "
                 f">= {args.severity_floor}; breadth (floor 1) kept as a sensitivity"
             ),
-            # The published arm's onsets and false alarms are graded on its own
-            # rule (scorecard.published_truth), not on the canonical truth.
-            "published_rule_version": PUBLISHED_RULE_VERSION,
+            # The published arm's onsets and false alarms are graded on the
+            # rule each row was published under (scorecard.published_truth), not
+            # on the canonical truth. The rules present in this window (rows
+            # without published_rule = rule 1).
+            "published_rule_versions": published_rules,
         },
         "window": {"start": window_start, "end": window_end, "days": args.days},
         "counts": {
@@ -961,6 +981,8 @@ def main(argv: Iterable[str] | None = None) -> int:
         "confusion_degradation": {
             "matrix_shadow": conf_degradation,
             "matrix_published": conf_degradation_published,
+            # Which published-condition rules produced the rows in that matrix.
+            "matrix_published_rule_versions": published_rules,
             "truth_source": "trip_updates_assigned_n",
             "n_degraded_ticks": n_degraded,
             "independence": "independent (orthogonal to alerts and vehicle positions)",

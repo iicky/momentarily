@@ -449,11 +449,19 @@ def episode_scorecard(
     gradeable_model_eps = [
         m for m in model_eps if not any(_matches(m, s, lead_sec=0) for s in standing)
     ]
+    severe_standing = [t for t in truth_eps if t.standing]
     card: dict[str, Any] = {
+        # Top-level counts describe the severe `truth_eps` population (the one
+        # recovery grades on); with `published_truth_eps`, the same counts for
+        # the published arm's own truth sit in the `published_truth` block.
         "n_truth_episodes": len(truth_eps),
         "n_model_episodes": len(model_eps),
-        "n_standing_excluded": len([t for t in truth_eps if t.standing]),
-        "n_model_episodes_in_standing": len(model_eps) - len(gradeable_model_eps),
+        "n_standing_excluded": len(severe_standing),
+        "n_model_episodes_in_standing": sum(
+            1
+            for m in model_eps
+            if any(_matches(m, s, lead_sec=0) for s in severe_standing)
+        ),
         # The published condition arm this scorecard grades (model_episodes off
         # published_arm), named from its condition_source mix — 'alerts' post the
         # 2026-09-14 retirement, 'movement' before. recovery_movement below keeps
@@ -482,6 +490,7 @@ def episode_scorecard(
             f"2 = plus plain delay alerts ({', '.join(sorted(DELAY_ALERT_TYPES))})",
             "n_truth_episodes": len(published_truth_eps),
             "n_standing_excluded": len(standing),
+            "n_model_episodes_in_standing": len(model_eps) - len(gradeable_model_eps),
             "graded": ["onset_latency", "false_alarms"],
         }
     if movement_dwell_lookup is not None:

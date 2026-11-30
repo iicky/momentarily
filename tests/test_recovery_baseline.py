@@ -18,7 +18,7 @@ import pytest
 
 from momentarily.hmm import Observation
 from training import recovery_baseline as rb
-from training.episodes import TICK_SECONDS, Episode
+from training.episodes import TICK_SECONDS, Episode, extract_episodes
 from training.recovery_baseline import (
     MIN_CELL_SAMPLES,
     PopulationEpisode,
@@ -358,3 +358,28 @@ def test_write_recovery_baseline_defers_pointer_when_transactional(
     # for the transactional flush at the end of the run.
     assert client.puts == [f"{pp.VERSIONED_RECOVERY_BASELINE_PREFIX}v{trained_at}.json"]
     assert [p.key for p in pending] == [pp.RECOVERY_BASELINE_KEY]
+
+
+def test_published_truth_grades_each_tick_by_its_own_rule() -> None:
+    """A window straddling the published-rule change: rows before it carry no
+    published_rule (rule 1, severe-only), rows after carry rule 2. A plain-delay
+    episode in the rule-1 half was deliberately not shown, so it must not be a
+    published-truth episode (it would grade as a miss); the same episode in the
+    rule-2 half must be one. Severe incidents count under both rules, and a tick
+    no row covers inherits the latest rule before it."""
+    t0 = 1_700_000_100
+    tick = [t0 + k * TICK_SECONDS for k in range(30)]
+    rows = [SimpleNamespace(ts=tick[k], published_rule=None) for k in range(10)]
+    rows += [SimpleNamespace(ts=tick[k], published_rule=2) for k in range(10, 20)]
+    rule_at = rb.published_rule_by_tick(cast("Any", rows))
+    assert [rule_at(tick[k]) for k in (0, 9, 10, 25)] == [1, 1, 2, 2]
+    assert rule_at(t0 - TICK_SECONDS) == 1
+
+    obs = [_obs("A", tick[k], ("Delays",)) for k in (2, 3, 4)]  # rule-1 era
+    obs += [_obs("B", tick[k], ("Delays",)) for k in (12, 13, 14)]  # rule-2 era
+    obs += [_obs("C", tick[k], ("Severe Delays",)) for k in (3, 4)]
+    obs += [_obs("D", tick[k], ("Some Delays",)) for k in (22, 23)]  # no rows
+    truth = rb.published_mta_truth(obs, rule_at)
+    eps = extract_episodes(truth, {}, window_start=tick[0], window_end=tick[29])
+    assert sorted(e.route for e in eps) == ["B", "C", "D"]
+    assert truth[("A", tick[3])] == "normal"

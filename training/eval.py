@@ -129,13 +129,17 @@ class PredictionRecord:
     recovery_source: str | None = None
     # The published current-state condition + its source at this tick (the
     # alert-shadow HMM read is `condition` above). As of the 2026-09-14 retirement
-    # this is the severity-graded ALERT read (condition_source 'alerts'); rows
-    # before then are movement-sourced. None for JSONL written before published-arm
-    # grading shipped. The review's published-arm graders read it directly, so they
+    # this is the ALERT read (condition_source 'alerts'); rows before then are
+    # movement-sourced. None for JSONL written before published-arm grading
+    # shipped. The review's published-arm graders read it directly, so they
     # follow the definition change without a code change; condition_source records
     # which arm produced each row so a straddling window is never graded as one.
     published_condition: str | None = None
     condition_source: str | None = None
+    # mapping.PUBLISHED_RULE_VERSION that produced an alerts-sourced
+    # published_condition. None on rows written before the Worker stamped it,
+    # which on the alerts arm means rule 1 (severe-only).
+    published_rule: int | None = None
     # When the published movement regime was entered. 0 for JSONL written before
     # the movement regime clock shipped. Elapsed time in the regime is what the
     # movement dwell curve is conditioned on, so a grader cannot reconstruct the
@@ -173,6 +177,7 @@ class PredictionRecord:
             recovery_source=raw.get("recovery_source"),
             published_condition=raw.get("published_condition"),
             condition_source=raw.get("condition_source"),
+            published_rule=_opt_int(raw.get("published_rule")),
             movement_regime_entered_at=int(raw.get("movement_regime_entered_at") or 0),
             matched_n=_opt_int(raw.get("matched_n")),
             advanced_n=_opt_int(raw.get("advanced_n")),
@@ -554,17 +559,31 @@ def published_arm_source_composition(
 
 def published_arm_label(predictions: Sequence[PredictionRecord]) -> str:
     """Honest name for the published arm, derived from its condition_source mix
-    rather than hard-coded. The published route_status.condition is the
-    severity-graded ALERT read as of the 2026-09-14 retirement; a window
-    straddling that date still carries movement-sourced rows from before it, so a
-    single-arm name over a mixed window would misdescribe the number under it."""
+    and, on the alerts arm, the published rule that produced it, rather than
+    hard-coded. The published route_status.condition is the ALERT read as of
+    the 2026-09-14 retirement; a window straddling that date still carries
+    movement-sourced rows from before it, and one straddling a rule change
+    carries alerts rows of both rules, so a single-arm name over a mixed window
+    would misdescribe the number under it."""
     sources = {
         s
         for s, c in published_arm_source_composition(predictions).items()
         if c and s in ("alerts", "movement")
     }
     if sources == {"alerts"}:
-        return "published_condition (alerts-primary)"
+        rules = {
+            p.published_rule or 1
+            for p in predictions
+            if p.condition_source == "alerts" and published_arm(p) in GRADEABLE_ARM
+        }
+        if rules == {1}:
+            return "published_condition (alerts-primary)"
+        if 1 in rules:
+            return (
+                "published_condition (alerts-primary, mixed severe-only and "
+                "plain-delay rules across a published-rule change)"
+            )
+        return "published_condition (alerts-primary, plain delays included)"
     if sources == {"movement"}:
         return "published_condition (movement-primary)"
     if sources == {"alerts", "movement"}:

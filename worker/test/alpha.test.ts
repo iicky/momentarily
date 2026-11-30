@@ -7,7 +7,13 @@
 import { describe, expect, test } from 'vitest';
 
 import type { RouteRoll } from '../src/alpha';
-import { alertConditionOnset, alertConditionTypeAtOnset, reseedForNewParams } from '../src/alpha';
+import {
+  alertConditionOnset,
+  alertConditionTypeAtOnset,
+  publishedClock,
+  reseedForNewParams,
+  severeClock,
+} from '../src/alpha';
 import type { EmissionParams, HMMParams, Observation } from '../src/hmm';
 import { forwardStep } from '../src/hmm';
 
@@ -134,12 +140,12 @@ describe('reseedForNewParams', () => {
 describe('alertConditionOnset', () => {
   const NOW = 1_700_100_000;
 
-  function roll(publishedCondition: string, enteredAt: number | null): RouteRoll {
-    return {
+  function roll(publishedCondition: string, enteredAt: number | null) {
+    return publishedClock({
       ...disruptedRoll(),
       published_condition: publishedCondition,
       condition_entered_at: enteredAt,
-    };
+    });
   }
 
   test('holds the onset while the graded state is unchanged', () => {
@@ -169,13 +175,16 @@ describe('alertConditionOnset', () => {
     // alpha.json written before the onset fields shipped: prev.published_condition
     // is undefined, so the first usable tick starts at now rather than carrying
     // undefined into the public contract.
-    expect(alertConditionOnset(disruptedRoll(), 'disrupted', NOW)).toBe(NOW);
+    expect(alertConditionOnset(publishedClock(disruptedRoll()), 'disrupted', NOW)).toBe(NOW);
   });
 });
 
 describe('alertConditionTypeAtOnset', () => {
   const NOW = 1_700_100_000;
 
+  // The climatology's clock is the severe one; these rolls carry only the
+  // legacy published fields, so severeClock seeds from them (the published
+  // condition WAS the severe grade when they were written).
   function roll(
     publishedCondition: string,
     enteredAt: number | null,
@@ -193,35 +202,41 @@ describe('alertConditionTypeAtOnset', () => {
     // The incident began under "Delays"; a "Severe Delays" alert is now primary,
     // but the climatology must stay keyed on the onset "Delays" cell.
     expect(
-      alertConditionTypeAtOnset(roll('disrupted', NOW - 3600, 'Delays'), 'disrupted', 'Severe Delays'),
+      alertConditionTypeAtOnset(
+        severeClock(roll('disrupted', NOW - 3600, 'Delays')),
+        'disrupted',
+        'Severe Delays',
+      ),
     ).toBe('Delays');
   });
 
   test('captures the current primary when the condition clock restarts', () => {
     expect(
-      alertConditionTypeAtOnset(roll('normal', NOW - 3600, null), 'disrupted', 'Severe Delays'),
+      alertConditionTypeAtOnset(severeClock(roll('normal', NOW - 3600, null)), 'disrupted', 'Severe Delays'),
     ).toBe('Severe Delays');
   });
 
   test('first tick (no prior roll) captures the current primary', () => {
-    expect(alertConditionTypeAtOnset(undefined, 'disrupted', 'Delays')).toBe('Delays');
+    expect(alertConditionTypeAtOnset(severeClock(undefined), 'disrupted', 'Delays')).toBe('Delays');
   });
 
   test('restarts (recaptures) after a null-clock tick even if the label repeats', () => {
     expect(
-      alertConditionTypeAtOnset(roll('disrupted', null, 'Delays'), 'disrupted', 'Severe Delays'),
+      alertConditionTypeAtOnset(severeClock(roll('disrupted', null, 'Delays')), 'disrupted', 'Severe Delays'),
     ).toBe('Severe Delays');
   });
 
   test('schedule (not_scheduled) and unknown carry no onset type', () => {
     expect(
-      alertConditionTypeAtOnset(roll('not_scheduled', NOW - 3600, 'Delays'), 'not_scheduled', 'X'),
+      alertConditionTypeAtOnset(severeClock(roll('not_scheduled', NOW - 3600, 'Delays')), 'not_scheduled', 'X'),
     ).toBeNull();
-    expect(alertConditionTypeAtOnset(roll('unknown', NOW - 3600, 'Delays'), 'unknown', 'X')).toBeNull();
+    expect(
+      alertConditionTypeAtOnset(severeClock(roll('unknown', NOW - 3600, 'Delays')), 'unknown', 'X'),
+    ).toBeNull();
   });
 
   test('a legacy roll without the field recaptures the current primary', () => {
-    expect(alertConditionTypeAtOnset(disruptedRoll(), 'disrupted', 'Delays')).toBe('Delays');
+    expect(alertConditionTypeAtOnset(severeClock(disruptedRoll()), 'disrupted', 'Delays')).toBe('Delays');
   });
 
   test('a legacy IN-FLIGHT roll (condition clock present, no onset type) withholds, not guesses', () => {
@@ -234,11 +249,59 @@ describe('alertConditionTypeAtOnset', () => {
       published_condition: 'disrupted',
       condition_entered_at: NOW - 3600,
     };
-    expect(alertConditionTypeAtOnset(legacy, 'disrupted', 'Severe Delays')).toBeNull();
+    expect(alertConditionTypeAtOnset(severeClock(legacy), 'disrupted', 'Severe Delays')).toBeNull();
   });
 
   test('the onset type is carried through a params reseed', () => {
     const reseeded = reseedForNewParams(roll('disrupted', NOW - 3600, 'Delays'));
     expect(reseeded.condition_alert_type_at_entry).toBe('Delays');
+  });
+});
+
+describe('severe clock beside the published one', () => {
+  const NOW = 1_700_100_000;
+
+  // A route published disrupted on a plain Delays alert for an hour, severe
+  // grade normal throughout, written by the current deploy.
+  const delaysOnly: RouteRoll = {
+    ...disruptedRoll(),
+    published_condition: 'disrupted',
+    condition_entered_at: NOW - 3600,
+    severe_condition: 'normal',
+    severe_entered_at: NOW - 3600,
+    severe_alert_type_at_entry: 'Delays',
+  };
+
+  test('a Delays -> Severe Delays escalation restarts the severe clock, not the published one', () => {
+    expect(alertConditionOnset(publishedClock(delaysOnly), 'disrupted', NOW)).toBe(NOW - 3600);
+    expect(alertConditionOnset(severeClock(delaysOnly), 'disrupted', NOW)).toBe(NOW);
+    expect(alertConditionTypeAtOnset(severeClock(delaysOnly), 'disrupted', 'Severe Delays')).toBe(
+      'Severe Delays',
+    );
+  });
+
+  test('severe fields, once written, win over the published ones', () => {
+    expect(severeClock(delaysOnly)).toEqual({
+      condition: 'normal',
+      entered_at: NOW - 3600,
+      alert_type_at_entry: 'Delays',
+    });
+  });
+
+  test('a legacy in-flight severe incident keeps its onset across the deploy', () => {
+    // Written by the severe-only deploy: no severe fields, published = severe.
+    const legacy: RouteRoll = {
+      ...disruptedRoll(),
+      published_condition: 'disrupted',
+      condition_entered_at: NOW - 3600,
+      condition_alert_type_at_entry: 'Severe Delays',
+    };
+    expect(alertConditionOnset(severeClock(legacy), 'disrupted', NOW)).toBe(NOW - 3600);
+    expect(alertConditionTypeAtOnset(severeClock(legacy), 'disrupted', 'Delays')).toBe('Severe Delays');
+  });
+
+  test('the severe clock is carried through a params reseed', () => {
+    const reseeded = reseedForNewParams(delaysOnly);
+    expect(severeClock(reseeded)).toEqual(severeClock(delaysOnly));
   });
 });

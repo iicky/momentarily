@@ -55,6 +55,7 @@ import type { RouteRoll } from './alpha';
 import { checkRunId, putRunObject, runArchiveKey } from './archive';
 import { STATES } from './hmm';
 import type { State } from './hmm';
+import { PUBLISHED_RULE_VERSION } from './mapping';
 import { conditionalPut, createOnce } from './r2';
 import type { RegimeChange, RegimeEntry } from './regime';
 import type { Inference } from './snapshot';
@@ -98,12 +99,16 @@ export interface PredictionRecord {
   // The grader segments by this so a fresh retrain's predictions are judged
   // separately from old-params rows in the same window.
   params_version: number;
-  // The published movement-primary current-state condition and its source at
-  // this tick (the alert-shadow lives in `condition` above). Lets the grader
-  // score the escalation arm — movement disrupted where the alert feed read
-  // normal — against later alerts as delayed truth.
+  // The published current-state condition and its source at this tick (the
+  // alert-shadow lives in `condition` above). Movement-sourced before
+  // 2026-09-14, the alert read since.
   published_condition: string;
   condition_source: string;
+  // Version of the rule that produced published_condition on the alerts arm
+  // (mapping.ts PUBLISHED_RULE_VERSION: 2 = plain delay alerts read disrupted).
+  // Absent on rows written before it existed. The review labels the published
+  // arm by it, so a window straddling a rule change never grades as one arm.
+  published_rule: number;
   // When the published movement regime was entered (the movement arm's own
   // clock, distinct from regime_entered_at above, which is the filter's). 0
   // when movement has no regime for the route this tick. Elapsed time in the
@@ -188,6 +193,7 @@ export function buildPredictionRows(args: {
       params_version: args.paramsVersion,
       published_condition: rs.condition,
       condition_source: rs.condition_source,
+      published_rule: PUBLISHED_RULE_VERSION,
       // From the same one-tick-lagged doc the snapshot published the
       // condition from, so the row describes the regime consumers saw.
       movement_regime_entered_at: args.movementRegimes?.[routeId]?.entered_at ?? 0,

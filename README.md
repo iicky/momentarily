@@ -105,13 +105,20 @@ Every snapshot also carries its envelope: **`generated_at`** (epoch seconds the 
 Full schema in [`src/momentarily/schema.py`](src/momentarily/schema.py).
 
 **What `condition` means now.** As of 2026-09-14, `route_status.condition` is the
-**severity-graded alert read** — the SAME definition the weekly review grades as
-truth: an active non-planned alert of a severe tier (Severe Delays or a
-suspension) reads *disrupted*/*suspended*, a planned "No Scheduled Service" alert
-reads *not_scheduled*, and everything else reads *normal*. It is *unknown* only
+**alert read**: an active non-planned suspension reads *suspended*; Severe
+Delays or a plain delay alert (Delays, Some Delays, Slow Speeds) reads
+*disrupted*; a planned "No Scheduled Service" alert reads *not_scheduled*; and
+everything else — reroutes, skipped stops, express-to-local, planned work,
+advisories such as "Expect Delays" — reads *normal*. Until the plain delay types
+were added it was severe-only, the same truth the regime grading still uses; the
+weekly review grades the published condition against its own rule, versioned as
+`published_rule` on each `v1/predictions` row. It is *unknown* only
 when the alert feed itself is stale or unparsed. `condition_source` is `"alerts"`
 (or `"schedule"`/`"unknown"`), and `condition_entered_at` is the alert regime's
-onset. The train-movement HMM and the vehicle-movement classifiers were retired
+onset. The recovery climatology is only served while a Severe Delays or
+suspension alert is active, timed from that severe onset: it is fitted on severe
+incidents and has no population for ordinary delays. The train-movement HMM and
+the vehicle-movement classifiers were retired
 from this field after three vehicle-position primitives and the alert-shadow HMM
 each graded as carrying no disruption signal against the independent supply
 truth; they keep running into `v1/predictions` so they can still be graded, and
@@ -123,7 +130,7 @@ The independent supply axis (`service_condition`) is unchanged.
 
 ## Method
 
-**Condition** is the severity-graded read of the MTA alert feed: a non-planned alert at a severe tier (Severe Delays or a suspension) reads *disrupted*/*suspended*, a planned No Scheduled Service alert reads *not_scheduled*, and everything else reads *normal*. **Measured surfaces** — `station_flow`, `segment_flow`, `observations` (the observed headway at each route/direction's reference stop), and `platform_crowding` — derive from the vehicle-position feed and describe what trains are doing, independent of the condition call. **Recovery** is the empirical causal climatology: how long past disruptions of the same type on the same route actually lasted, conditioned on how long the current one has already run. Every fitted curve has lost to this number, so the climatology ships directly and is the bar any fitted estimate must beat. Grading is **event-based** — condition and recovery are scored per incident episode, not per tick — with weekly re-estimation of the training window.
+**Condition** is the read of the MTA alert feed: a non-planned suspension reads *suspended*, Severe Delays or a plain delay alert reads *disrupted*, a planned No Scheduled Service alert reads *not_scheduled*, and everything else (reroutes, skipped stops, planned work) reads *normal*. **Measured surfaces** — `station_flow`, `segment_flow`, `observations` (the observed headway at each route/direction's reference stop), and `platform_crowding` — derive from the vehicle-position feed and describe what trains are doing, independent of the condition call. **Recovery** is the empirical causal climatology: how long past disruptions of the same type on the same route actually lasted, conditioned on how long the current one has already run. Every fitted curve has lost to this number, so the climatology ships directly and is the bar any fitted estimate must beat. Grading is **event-based** — condition and recovery are scored per incident episode, not per tick — with weekly re-estimation of the training window.
 
 User-facing fields graduate from a shadow-logging phase to the published snapshot only after review. Event-based grading criteria: onset-detection latency, recovery time as a full predicted distribution (CRPS/PIT against a causally-fitted duration-climatology skill baseline), and false-alarm episodes cross-checked against the independent train-movement signal. The older tick-level view (prequential Brier of `p_normal_in_H` against the model's own subsequently-published `condition`, with persistence/climatology baselines and reliability diagrams) is kept only as a secondary calibration read: on the sticky severe-only truth persistence is near-optimal on the no-event majority, so tick Brier vs persistence is a degenerate yardstick and no longer drives graduation. This is anchored to real MTA alerts but is not yet an independent measure of service recovery (e.g. against GTFS trip-updates).
 

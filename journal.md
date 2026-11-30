@@ -11603,3 +11603,205 @@ fixed and has a test:
 
 The match rates are now 95.04% on 09-15 and 92.32% on 10-19, so the gates
 still pass.
+## 2026-11-21 plain-delay-alerts-publish-as-delays
+
+origin: agent
+
+Owner decision: a line now reads *disrupted* (the contract's state for
+delays) when the MTA has an active non-planned plain delay alert on it, not
+only for Severe Delays. The rule lives in one list shared by Python and the
+Worker (`DELAY_ALERT_TYPES` = Delays, Some Delays, Slow Speeds; exact match),
+pinned by the graded-state parity fixture. Severe Delays and suspensions are
+unchanged. Reroutes, skipped stops, express-to-local, Part Suspended and other
+service changes still read normal, because the contract has no state for a
+reroute. Planned work and advisory-only types such as "Expect Delays" (the
+seasonal leaf notice, posted as planned work) do not count. The snapshot
+contract shape is unchanged.
+
+**Grading decision: no `TRUTH_VERSION` bump.** The severe-only truth
+(floor 2, truth_version 2) stays the model truth. The 2026-09-03 and
+2026-09-05 entries measured why tier-1 alerts must stay out of it: EM
+re-discovers ordinary Delays (about 17 times the severe mass), and folding
+them back in hides the genuine severe under-call behind deliberate filtering.
+The badge does not affect either finding. Instead, the published arm gets its
+own versioned rule (`PUBLISHED_RULE_VERSION` 2). The Worker stamps it on every
+`v1/predictions` row as `published_rule`. The review's episode scorecard
+grades the published arm's onsets and false alarms against episodes of that
+rule (`published_truth` block). It does not grade them against the severe
+truth, which would score every plain-delay episode as a false alarm. The arm
+label says "plain delays included", or "mixed" across the rule change.
+Recovery still grades on the severe episodes.
+
+Two consequences that would have been wrong if left alone:
+
+- The recovery climatology is fitted on severe-truth episodes, and its
+  "Delays" cells are the onset key of severe incidents. Serving it on a
+  plain-delay badge would quote severe durations for an ordinary delay. The
+  Worker now keeps a second, severe-only clock on the roll
+  (`severe_condition`, `severe_entered_at`, `severe_alert_type_at_entry`).
+  Climatology is served only while the severe grade is disrupted or
+  suspended, and is timed from the severe onset. A Delays -> Severe Delays
+  escalation therefore restarts the climatology clock while the badge clock
+  holds. Rolls written before this change seed the severe clock from their
+  published fields, which were the severe grade then, so an in-flight
+  incident keeps its onset across the deploy.
+- The review's escalation arm read the published archive as its "movement"
+  source. Since 2026-09-14 that archive is the alert read. With plain delays
+  in it, the alert feed would be scored against itself as unconfirmed
+  movement escalations. Only rows whose `condition_source` is not "alerts"
+  count as the archive source now; otherwise the arm uses the offline
+  movement rule.
+
+Not changed, and recorded: `movement_backfill.ticks_from_predictions` (the
+`dwell_movement` fit) reads every published row, including the alerts-sourced
+ones since 2026-09-14. Those regimes now include plain delays. This predates
+the change, and that arm's recovery is withheld from the public snapshot.
+
+**Measured effect, 2026-08-12..10-18 (68 service days, 567,443 published
+route-ticks).** Alert intervals are the rider-truth audit's own. Runs come
+from archive/alerts, and an unknown end is imputed at the median
+declared-end offset, the audit's headline convention. Episodes are the
+audit's 11,660 unplanned, fully observed rider-delay episodes. Check: the old
+rule rebuilt this way agrees with the archived alerts-sourced
+`published_condition` on 99.94% of 288,202 route-ticks. Rebuilding from the
+archive's `active_period` instead over-extends: it read 25% of route-ticks
+severe and agreed on only 69%, so it was discarded.
+
+| | old (severe-only) | new (+ plain delays) |
+|---|---|---|
+| route-ticks reading delayed | 0.17% | 11.08% |
+| rider episodes covered (any delayed tick during the episode) | 1.1% (126) | 34.5% (4,026) |
+| lag, delayed onset minus episode start, p25/p50/p75 min | -45 / +5 / +41 | -55 / -15 / 0 |
+| delayed route-ticks with no rider episode on the route (false-alarm proxy) | 23.6% | 58.4% |
+
+Every newly delayed tick is a "Delays" alert. No "Some Delays" or "Slow
+Speeds" alert appears in the archive window.
+The false-alarm proxy is an upper bound. It counts a tick as unmatched when
+rider truth could not judge the line: 35% of buckets are UNKNOWN, and FS, SI,
+H, SS and Z are 90% or more unknown. Rider truth is also 90% gap-only.
+Coverage stays below the audit's 37% for any alert because service-change
+alerts stay out of the badge.
+
+Per route (delayed share old -> new; episode coverage old -> new; false-alarm
+proxy new):
+
+| route | delayed | covered | eps | FA proxy |
+|---|---|---|---|---|
+| 1 | 0.1 -> 7.9% | 0.4 -> 22.5% | 516 | 62% |
+| 2 | 0.2 -> 15.2% | 0.7 -> 32.6% | 815 | 50% |
+| 3 | 0.2 -> 9.4% | 0.5 -> 29.8% | 386 | 72% |
+| 5 | 0.0 -> 11.1% | 0.0 -> 27.8% | 672 | 59% |
+| 6 | 0.0 -> 14.2% | 0.0 -> 31.3% | 873 | 40% |
+| A | 0.9 -> 38.0% | 2.6 -> 45.4% | 1,254 | 54% |
+| B | 0.2 -> 9.9% | 1.3 -> 34.4% | 450 | 52% |
+| C | 0.5 -> 20.2% | 2.2 -> 38.9% | 360 | 71% |
+| D | 0.8 -> 27.9% | 2.1 -> 36.5% | 1,016 | 54% |
+| E | 0.2 -> 23.2% | 1.1 -> 36.4% | 841 | 50% |
+| F | 0.3 -> 33.0% | 1.1 -> 41.6% | 1,027 | 58% |
+| G | 0.2 -> 6.2% | 0.0 -> 25.5% | 137 | 76% |
+| J | 0.0 -> 4.6% | 0.0 -> 19.0% | 258 | 78% |
+| L | 0.1 -> 8.2% | 0.8 -> 23.6% | 518 | 50% |
+| M | 0.0 -> 7.6% | 0.3 -> 26.4% | 341 | 74% |
+| N | 0.4 -> 18.1% | 1.2 -> 36.2% | 818 | 57% |
+| Q | 0.1 -> 14.5% | 0.7 -> 34.2% | 805 | 56% |
+| R | 0.1 -> 14.8% | 1.6 -> 40.3% | 320 | 80% |
+| W | 0.3 -> 7.2% | 1.3 -> 43.7% | 231 | 60% |
+
+The A line reads delayed 38% of its published time under the new rule, and F
+33%. All of the increase comes from plain "Delays" alerts. Whether these are long
+standing advisories or many short incidents was not measured here; riders
+will see them either way.
+
+## 2026-11-26 plain-delay-freshness-filter
+
+origin: agent
+
+Measurement only; the shipped rule is unchanged. Filter tested: a plain delay
+alert (Delays, Some Delays, Slow Speeds) makes a line read delayed only while
+`now - updated_at <= T`. `updated_at` comes from the latest version of the
+alert seen so far. Severe Delays and suspensions are unchanged.
+
+**Field.** The field is the MTA's `mercury_alert.updated_at`. It is
+trustworthy as a last-update time. Over 7,784 non-planned alert ids and
+14,174 archived versions (2026-07-21..10-20):
+
+- No version lacks `updated_at`, and no two versions of one id share it.
+- `observed_at - updated_at` has a median of 142 s and a p95 of 288 s. 97.5%
+  of versions land within one poll; the max is 2,099 s. The archive therefore
+  sees each stamped update within about one poll. That lag holds month by
+  month (p50 163, 146, 136, 131 s).
+- The stamp tracks real edits. Of 6,390 consecutive version pairs, 238 (3.7%)
+  changed nothing visible. The rest changed the header, the description, the
+  active period or the routes. Period-only changes are the largest class
+  (1,894).
+
+The text and period diff between polls is no alternative. The archive keys
+on `(id, updated_at)`, so it holds no un-stamped versions to diff. The
+2026-10-20 silent edits (6 of 170 pairs, all `active_period`) are updates the
+archive and this filter cannot see. Freshness here is therefore a slight
+lower bound. The `numbered` feed's per-poll ids do not apply: this archive is
+the camsys alerts feed. Updates on plain Delays come every 13 min at the
+median (p25 6.8, p75 26, p90 56; n = 5,786).
+
+**Effect.** The window is 2026-08-12..10-18, with the same 567,443 published
+route-ticks, the same 11,660 rider episodes and the same metrics as the
+2026-11-21 entry. Freshness starts at each version's `observed_at`, so the
+Worker could reproduce it live. "FA unjudgeable" is the share of false-alarm
+proxy ticks where every direction of rider truth is UNKNOWN.
+
+| rule | delayed | covered | lag p50 | FA proxy | FA unjudgeable | A | F |
+|---|---|---|---|---|---|---|---|
+| old (severe-only) | 0.2% | 1.1% | +5 | 23.6% | 13.3% | 0.9% | 0.3% |
+| option 1 (no filter) | 11.1% | 34.5% | -15 | 58.4% | 9.8% | 38.0% | 33.0% |
+| T = 10 min | 4.6% | 26.9% | 0 | 55.9% | 11.2% | 14.7% | 11.0% |
+| T = 20 min | 7.1% | 30.4% | -5 | 56.7% | 11.0% | 21.8% | 17.4% |
+| T = 30 min | 8.1% | 31.7% | -5 | 56.8% | 10.8% | 24.8% | 20.3% |
+| T = 60 min | 9.3% | 33.1% | -10 | 57.1% | 10.3% | 29.4% | 24.3% |
+
+16.1% of option 1's flagged route-ticks come only from plain delay alerts
+last updated more than 60 min earlier.
+
+Negative result: freshness does not improve precision. The false-alarm proxy
+moves only 58.4% -> 55.9% even at T = 10, where the filter cuts flagged time
+by 59% and coverage by 7.6 points. Stale and fresh Delays time overlaps rider
+episodes at almost the same rate. The filter therefore mainly trades
+exposure for coverage, mostly on A and F. It does not separate real delays
+from posted-but-over ones.
+
+Known grading defect, recorded and not fixed here: `review.py` builds the
+published truth with rule 2 for every row. A window holding archived rule-1
+rows would score the tier-1 episodes those rows deliberately did not show as
+missed detections. The fix is to build the truth per row by
+`published_rule`, or to grade the two rule cohorts apart, with a
+mixed-window test.
+
+## 2026-11-26 published-truth-per-row-rule-and-poll-lag-correction
+
+origin: agent
+
+**Correction to plain-delay-freshness-filter above.** The entry says 97.5% of
+versions land within one poll (300 s). The script behind that number counted
+`0 <= observed_at - updated_at <= 330`, not `<= 300`. The correct counts over
+14,174 versions are:
+
+- 13,592 (95.9%) within 0..300 s;
+- 347 (2.4%) over 300 s;
+- 235 (1.7%) slightly negative, i.e. observed before the stamp.
+
+The median (142 s) and the p95 (288 s) stand. So does the conclusion that
+`updated_at` is trustworthy.
+
+**Grading fix.** The review built the published arm's truth with rule 2
+(plain delays included) for every tick. A window straddling the rule change
+would then score the plain-delay episodes that rule-1 rows deliberately did
+not show as missed detections. The fix:
+
+- `published_mta_truth` now grades each tick by the rule in force then.
+  `published_rule_by_tick` reads that rule off the archived rows'
+  `published_rule`. A row without the field is rule 1. A tick no row covers
+  carries the latest earlier rule forward, because the Worker deploys one rule
+  fleet-wide.
+- The scorecard's `published_truth` block reports the rule versions present
+  in the window (`rule_versions`).
+- A test covers a window straddling the change: a rule-1 Delays episode is not
+  a truth episode, a rule-2 one is, and severe episodes count under both.

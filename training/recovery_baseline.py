@@ -25,15 +25,20 @@ the trainer's cell key and the Worker's serve-time key are the identical string.
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping, Sequence
+from bisect import bisect_right
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
 from momentarily.hmm import Observation
-from momentarily.mapping import CANONICAL_SEVERITY_FLOOR, severity_tier
+from momentarily.mapping import (
+    CANONICAL_SEVERITY_FLOOR,
+    DELAY_ALERT_TYPES,
+    severity_tier,
+)
 from training.episodes import Episode, disruptive_types_by_key, extract_episodes
-from training.eval import load_predictions, snap_tick
+from training.eval import PredictionRecord, load_predictions, snap_tick
 from training.load_r2 import (
     PresenceMask,
     build_tick_observations,
@@ -93,6 +98,65 @@ def derive_graded_mta_state(alert_types: tuple[str, ...], *, floor: int) -> str:
     if any(t >= floor for t in tiers):
         return "disrupted"
     return "normal"
+
+
+def published_alert_state(alert_types: tuple[str, ...]) -> str:
+    """The public route_status.condition rule (PUBLISHED_RULE_VERSION) from a
+    route-tick's active non-planned alert_types: the canonical severe-only grade,
+    plus any plain delay alert (mapping.DELAY_ALERT_TYPES, exact match) reading
+    disrupted. A suspension still wins as suspended; reroutes, skipped stops and
+    other tier-1 service changes stay normal. worker/src/mapping.ts
+    derivePublishedAlertState is the hand-port, pinned by the parity fixture."""
+    state = derive_graded_mta_state(alert_types, floor=CANONICAL_SEVERITY_FLOOR)
+    if state == "normal" and any(at in DELAY_ALERT_TYPES for at in alert_types):
+        return "disrupted"
+    return state
+
+
+def published_rule_by_tick(
+    predictions: Sequence[PredictionRecord],
+) -> Callable[[int], int]:
+    """tick -> the published-condition rule (mapping.PUBLISHED_RULE_VERSION) in
+    force then, read off the archived rows' own `published_rule`. A row without
+    the field was written under rule 1 (severe-only). A tick no row covers takes
+    the rule of the latest row before it (the Worker deploys one rule to every
+    route at once), and rule 1 before the first row."""
+    by_tick: dict[int, int] = {}
+    for p in predictions:
+        t = snap_tick(p.ts)
+        by_tick[t] = max(by_tick.get(t, 1), p.published_rule or 1)
+    ticks = sorted(by_tick)
+    rules = [by_tick[t] for t in ticks]
+
+    def rule_at(tick: int) -> int:
+        i = bisect_right(ticks, tick)
+        return rules[i - 1] if i else 1
+
+    return rule_at
+
+
+def published_mta_truth(
+    obs_list: list[TickObservation],
+    rule_at: Callable[[int], int],
+) -> dict[tuple[str, int], str]:
+    """(route, tick) -> the state the published-condition rule IN FORCE AT THAT
+    TICK assigns: rule 1 is the severe-only grade, rule 2 adds plain delays
+    (published_alert_state). The truth the published arm is graded against,
+    beside (never instead of) the canonical severe-only model truth
+    `mta_truth`. Grading each tick by its own rule keeps a window straddling a
+    rule change honest: a plain-delay episode rule-1 rows deliberately did not
+    show is not a miss. Ticks absent from the dict had no active alert ->
+    'normal'."""
+    return {
+        (o.route_id, o.tick): (
+            published_alert_state(o.disruptive_types)
+            if rule_at(o.tick) >= 2
+            else derive_graded_mta_state(
+                o.disruptive_types, floor=CANONICAL_SEVERITY_FLOOR
+            )
+        )
+        for o in obs_list
+    }
 
 
 def load_truth_observations(

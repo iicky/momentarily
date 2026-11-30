@@ -14,6 +14,10 @@
         --network <layer-1 dir> --out <dir> --day YYYY-MM-DD \\
         [--lineage raw|legacy] [--build-id ID] [--partial] [--overwrite] \\
         [--report PATH]
+    python -m momentarily.model.events stop-events --root <layer-2 store> \\
+        --network <layer-1 dir> --out <dir> --service-date YYYY-MM-DD \\
+        [--lineage raw|legacy] [--build-id ID] [--partial] [--overwrite] \\
+        [--report PATH]
 
 ``match-index``: ``--network`` is a layer-1 output directory (``index.json``,
 ``<build_id>.json.gz``, and by default ``day_feed_map.json``). The build of
@@ -46,6 +50,15 @@ SupplyObservations (``match_build.build_supply``). Both print a JSON report
 layer-2 file, unless ``--partial`` builds from what there is and lists the
 hours left out; nothing is written then) or a conflicting stored file; 2 a
 bad date or a lineage that does not hold the window.
+
+``stop-events``: the service day's StopEvents
+(``stop_events.build_stop_events``): the runs of the day's window matched as
+``trip-match`` matches them, and the window's coverage computed per UTC day
+from the same store (recorder ticks and layer-2 files, as ``coverage``
+reads them). The report counts events per feed, flags and attributions,
+known "next"-family departures per feed, and the bound widths per family.
+Exit status as ``trip-match``; under ``--partial`` missing coverage inputs
+are listed (``coverage_left_out``) and their seconds count as uncovered.
 """
 
 from __future__ import annotations
@@ -69,6 +82,7 @@ from momentarily.model.events.coverage import (
 from momentarily.model.events.match_build import (
     TZ,
     Indexes,
+    MatchReport,
     build_supply,
     build_trip_match,
     lineage_window,
@@ -86,6 +100,7 @@ from momentarily.model.events.match_index import (
 )
 from momentarily.model.events.matching import service_day_window
 from momentarily.model.events.route_feed import load_route_feed
+from momentarily.model.events.stop_events import StopEventReport, build_stop_events
 from momentarily.model.network.contracts import DayFeedMap, NetworkSnapshot
 from momentarily.model.observations.derive.run import check_day
 from momentarily.model.observations.derive.storage import LocalStorage
@@ -240,7 +255,7 @@ def _cmd_matching(args: argparse.Namespace) -> int:
     except ValueError as err:
         print(err, file=sys.stderr)
         return 2
-    if args.record == "trip-match":
+    if args.record in ("trip-match", "stop-events"):
         start, end = service_day_window(args.period, TZ)
     else:
         start = int(datetime.fromisoformat(args.period).replace(tzinfo=UTC).timestamp())
@@ -264,25 +279,43 @@ def _cmd_matching(args: argparse.Namespace) -> int:
         print(err, file=sys.stderr)
         return 1
     code = code_provenance()
-    build = build_trip_match if args.record == "trip-match" else build_supply
-    reports = [
-        build(
-            LocalStorage(args.root),
-            LocalStorage(args.out),
-            indexes,
-            args.period,
-            lineage,
-            code["code_sha"],
-            code["dirty"],
-            overwrite=args.overwrite,
-            partial=args.partial,
+    storage, out = LocalStorage(args.root), LocalStorage(args.out)
+    reports: list[MatchReport | StopEventReport] = []
+    for lineage in held:
+        if args.record == "stop-events":
+            reports.append(
+                build_stop_events(
+                    storage,
+                    out,
+                    indexes,
+                    args.period,
+                    lineage,
+                    code["code_sha"],
+                    code["dirty"],
+                    overwrite=args.overwrite,
+                    partial=args.partial,
+                )
+            )
+            continue
+        build = build_trip_match if args.record == "trip-match" else build_supply
+        reports.append(
+            build(
+                storage,
+                out,
+                indexes,
+                args.period,
+                lineage,
+                code["code_sha"],
+                code["dirty"],
+                overwrite=args.overwrite,
+                partial=args.partial,
+            )
         )
-        for lineage in held
-    ]
     docs: list[dict[str, Any]] = []
     for r in reports:
         doc = asdict(r)
-        doc["match_rate"] = r.match_rate
+        if isinstance(r, MatchReport):
+            doc["match_rate"] = r.match_rate
         doc["failed"] = r.failed
         docs.append(doc)
     text = json.dumps({"period": args.period, "reports": docs}, indent=2) + "\n"
@@ -324,6 +357,7 @@ def main(argv: list[str] | None = None) -> int:
     for name, period, helptext in (
         ("trip-match", "--service-date", "build a service day's TripMatch file"),
         ("supply", "--day", "build a UTC day's SupplyObservation file"),
+        ("stop-events", "--service-date", "build a service day's StopEvent file"),
     ):
         p = sub.add_parser(name, help=helptext)
         p.add_argument("--root", type=Path, required=True)

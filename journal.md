@@ -11603,3 +11603,26 @@ fixed and has a test:
 
 The match rates are now 95.04% on 09-15 and 92.32% on 10-19, so the gates
 still pass.
+
+## 2026-11-26 events-stop-events
+
+origin: agent
+
+Stop events with arrival bounds and "next"-family departures are built. Two
+findings were not obvious:
+
+- Slice 4 keeps an old row when it opens a stop block. On 2026-11-01, 592
+  numbered arrivals (1.1%) opened with an old `vehicle_timestamp`, 439 of
+  them more than 12 hours old. The §3.2 widening moved their `after` back to
+  that time, and the "next" arrival p99 became 36,703 s. An old row now
+  reports no time (p99 73 s), and its event is flagged `held_old_timestamp`.
+  Runs whose every row is old emit nothing. The prototype dropped old rows,
+  so its figures never showed this.
+- On 10-22 one event has a departure that ends in the same second as its
+  arrival. Two `numbered` fetches finished in one second: the first showed
+  the train stopped at 212N, the second past it. The §3.2 tie rule gives
+  both bounds as `(1792708341, 1792708402]`, which is correct.
+
+Arrival containment against `archive/traversals` is 98.47% on 08-12 and
+98.76% on 09-15 (96.57% and 97.62% without widening). Pattern fields agree
+with TripMatch for all 1,073,780 events on eight days.

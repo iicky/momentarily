@@ -47,6 +47,7 @@ from momentarily.model.events.columns import LAYOUT_VERSION, RECORDS
 from momentarily.model.events.contracts import (
     SCHEMA_ID,
     CoverageInterval,
+    StopEvent,
     SupplyObservation,
     TripMatch,
 )
@@ -150,6 +151,17 @@ def _trip_match_belongs(record: BaseModel, key: UtcDayKey | ServiceDayKey) -> bo
     return record.lineage == key.lineage and record.service_date == key.service_date
 
 
+def _stop_event_key(record: BaseModel) -> NaturalKey:
+    assert isinstance(record, StopEvent)
+    return (record.run_id, record.seq)
+
+
+def _stop_event_belongs(record: BaseModel, key: UtcDayKey | ServiceDayKey) -> bool:
+    assert isinstance(record, StopEvent)
+    assert isinstance(key, ServiceDayKey)
+    return record.lineage == key.lineage and record.service_date == key.service_date
+
+
 def _supply_key(record: BaseModel) -> NaturalKey:
     assert isinstance(record, SupplyObservation)
     return (record.source, record.route_id, record.observed_at)
@@ -172,6 +184,7 @@ _FILING: dict[
 ] = {
     "coverage": (_coverage_key, _coverage_belongs),
     "trip_match": (_trip_match_key, _trip_match_belongs),
+    "stop_event": (_stop_event_key, _stop_event_belongs),
     "supply": (_supply_key, _supply_belongs),
 }
 

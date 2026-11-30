@@ -141,6 +141,49 @@ export function alertConditionTypeAtOnset(
     : primaryAlertType;
 }
 
+/** The alert-condition clock fields a tick writes onto a route's roll. */
+export type AlertClockFields = Pick<
+  RouteRoll,
+  | 'published_condition'
+  | 'condition_entered_at'
+  | 'severe_condition'
+  | 'severe_entered_at'
+  | 'severe_alert_type_at_entry'
+>;
+
+/**
+ * Advance both alert-condition clocks one tick: the published one (the badge's
+ * condition_entered_at) and the severe-only one the recovery climatology serves
+ * on. `publishedCondition`/`severeCondition` are this tick's
+ * snapshot.resolveAlertCondition outputs; `primaryAlertType` is this tick's
+ * primary. The two clocks restart independently, so a Delays -> Severe Delays
+ * escalation restarts the severe clock while the badge clock holds.
+ */
+export function advanceAlertClocks(
+  prev: RouteRoll | undefined,
+  publishedCondition: string,
+  severeCondition: string,
+  primaryAlertType: string | null,
+  observedAt: number,
+): AlertClockFields {
+  const prevSevere = severeClock(prev);
+  return {
+    published_condition: publishedCondition,
+    condition_entered_at: alertConditionOnset(
+      publishedClock(prev),
+      publishedCondition,
+      observedAt,
+    ),
+    severe_condition: severeCondition,
+    severe_entered_at: alertConditionOnset(prevSevere, severeCondition, observedAt),
+    severe_alert_type_at_entry: alertConditionTypeAtOnset(
+      prevSevere,
+      severeCondition,
+      primaryAlertType,
+    ),
+  };
+}
+
 // Posterior weight placed on the old argmax when reseeding across a params
 // swap. High enough that the predict step doesn't flip the regime on its own,
 // low enough that one tick of contrary evidence can.

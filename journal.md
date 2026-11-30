@@ -11828,3 +11828,31 @@ findings were not obvious:
 Arrival containment against `archive/traversals` is 98.47% on 08-12 and
 98.76% on 09-15 (96.57% and 97.62% without widening). Pattern fields agree
 with TripMatch for all 1,073,780 events on eight days.
+## 2026-11-29 plain-delay-review-fixes
+
+origin: agent
+
+These are review fixes on top of the plain-delay rule. The rule itself is
+unchanged.
+
+- Rider-facing copy: the line drawer told riders on every withheld card that
+  "our recovery times did not hold up when we checked them". A card disrupted
+  only by a plain delay never had an estimate, because the climatology covers
+  severe incidents only. Those cards now say there is no estimate for ordinary
+  delays. The old wording stays on the cards where it is true.
+- Grading took the rule per five-minute bucket as the maximum across every
+  route and run. A rule-1 row that shared a bucket with a rule-2 row across
+  the deploy was therefore graded as rule 2. The rule is now read per
+  route-tick. Where one route-tick holds rows of both rules, the rule of the
+  not-normal row the model episode reads applies; otherwise the lower rule
+  applies.
+- Escalation source: the `!= "alerts"` filter kept post-cutover
+  `schedule`/`unknown` rows. A test confirms the failure: a window of alerts
+  rows plus one line's not_scheduled/unknown rows chose the archive as its
+  source, and its not_scheduled run would have counted as an escalation. The
+  source now keeps only rows before the first alerts-sourced row.
+- The Worker's two alert clocks now advance in one function, and multi-tick
+  tests cover three cases. Delays -> Severe Delays keeps the badge onset while
+  the climatology times from the severe onset. Severe clearing under a
+  standing plain delay stops the climatology. Plain delays alone never serve
+  it.

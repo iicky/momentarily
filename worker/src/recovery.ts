@@ -4,8 +4,9 @@
  * Recovery is the product's differentiator and every fitted dwell curve has
  * lost to the empirical duration climatology (causal_skill still negative), so
  * the Worker serves the climatology straight rather than a curve: given a route
- * whose PUBLISHED condition is disrupted/suspended with a known onset and a
- * primary alert type, it reads the realized incident durations for that
+ * whose SEVERE-ONLY condition (Severe Delays or a suspension, not a plain delay
+ * alert) is disrupted/suspended with a known severe onset and onset primary
+ * alert type, it reads the realized incident durations for that
  * (route, alert_type) cell (pooled up when thin, see params.resolveRecoveryCell)
  * and publishes the REMAINING duration distribution conditioned on how long the
  * live disruption has already run — D - t | D > t. This is NOT a fitted curve,
@@ -91,8 +92,10 @@ export interface ClimatologyRecovery {
  * climatology, in which case the caller leaves recovery null (the fitted arms
  * stay withheld). Otherwise the median/IQR of the remaining duration, or an
  * indeterminate record (minutes null, recovery_indeterminate true) when the
- * disruption has outlived its population. `elapsedSec` is now - the badge's own
- * onset (condition_entered_at), clamped at 0.
+ * disruption has outlived its population. `elapsedSec` is now - the severe
+ * onset (the roll's severe_entered_at, see alpha.severeClock), clamped at 0 —
+ * not the badge's condition_entered_at, which a preceding plain delay can start
+ * earlier.
  */
 export function climatologyRecovery(
   doc: RecoveryBaselineDoc | null,

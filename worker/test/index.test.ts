@@ -1658,11 +1658,11 @@ describe('freshness.alerts_parse_degraded: alerts-schema drift abstention', () =
     expect(snapshot.freshness.alerts_parse_degraded).toBe(false);
     // The alert parsed through to the published list.
     expect(snapshot.alerts.map((x) => x.id)).toContain('lmm:alert:1');
-    // Route A grades 'normal' off the alert feed (ordinary Delays is sub-floor),
+    // Route A reads 'disrupted' off the alert feed (an ordinary Delays alert),
     // source 'alerts'; the abstention override is scoped strictly to a degraded
     // tick, and this feed parsed cleanly.
     const a = snapshot.route_status['A']!;
-    expect(a.condition).toBe('normal');
+    expect(a.condition).toBe('disrupted');
     expect(a.condition_source).toBe('alerts');
   });
 
@@ -1705,7 +1705,7 @@ describe('freshness.alerts_parse_degraded: alerts-schema drift abstention', () =
     };
     expect(snapshot.freshness.alerts_parse_degraded).toBe(false);
     expect(snapshot.alerts.map((x) => x.id)).toContain('lmm:alert:1');
-    expect(snapshot.route_status['A']!.condition).toBe('normal');
+    expect(snapshot.route_status['A']!.condition).toBe('disrupted');
   });
 
   test('a genuinely empty feed is a real quiet system, not degraded', async () => {

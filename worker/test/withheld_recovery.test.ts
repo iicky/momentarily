@@ -346,4 +346,56 @@ describe('recovery climatology is served on the ONSET alert type, not the drifti
     expect(inf.recovery_minutes).not.toBeNull();
     expect(inf.recovery_minutes!).toBeLessThan(100);
   });
+
+  test('a route disrupted only by a plain Delays alert is not served the severe climatology', () => {
+    // The published condition now reads disrupted on an ordinary Delays alert,
+    // but the climatology is fitted on severe-truth episodes, and its "Delays"
+    // cell is the onset key of SEVERE incidents. Serving it here would quote
+    // severe-incident durations for an ordinary delay, so recovery stays withheld.
+    const win = { window_start: NOW - 100_000, window_end: NOW };
+    const baseline: RecoveryBaselineDoc = {
+      schema_version: '1',
+      trained_at: NOW,
+      min_samples: 5,
+      ...win,
+      severity_floor: 2,
+      n_episodes: 10,
+      cells: {
+        R: { Delays: { n: 10, level: 'route', ...win, samples_min: [10, 15, 20, 25, 30, 35, 40, 45, 50, 55] } },
+      },
+      by_alert_type: {},
+      system: { n: 10, level: 'system', ...win, samples_min: [10, 15, 20, 25, 30, 35, 40, 45, 50, 55] },
+    };
+    const roll: RouteRoll = {
+      ...disruptedRoll(),
+      published_condition: 'disrupted',
+      condition_entered_at: NOW - 30 * MIN,
+      severe_condition: 'normal',
+      severe_entered_at: NOW - 30 * MIN,
+      severe_alert_type_at_entry: 'Delays',
+    };
+    const snapshot = buildSnapshot({
+      generatedAt: NOW,
+      alertsFreshness: NOW,
+      routeSnapshots: deriveRouteSnapshots(
+        {
+          entity: [
+            alertEntity({ id: 'lmm:alert:98', alertType: 'Delays', route: 'R', periods: [{ start: NOW - 30 * MIN }] }),
+          ],
+        },
+        NOW,
+      ),
+      rolls: { R: roll },
+      trainedParams: trained(['R']),
+      tickSeconds: TICK_SECONDS,
+      recoveryBaseline: baseline,
+      vehicleFreshFeeds: [],
+      vehicleExpectedFeeds: [],
+    });
+    const rs = snapshot.route_status.R!;
+    expect(rs.condition).toBe('disrupted');
+    expect(rs.condition_entered_at).toBe(NOW - 30 * MIN);
+    expect(rs.recovery!.recovery_source).not.toBe('climatology');
+    expect(rs.recovery!.recovery_minutes).toBeNull();
+  });
 });

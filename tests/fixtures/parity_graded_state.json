@@ -1,5 +1,11 @@
 {
   "canonical_floor": 2,
+  "published_rule_version": 2,
+  "delay_alert_types": [
+    "Delays",
+    "Slow Speeds",
+    "Some Delays"
+  ],
   "severity": [
     {
       "alert_type": "Suspended",
@@ -111,6 +117,10 @@
     },
     {
       "alert_type": "Brand New Mystery Type",
+      "tier": 0
+    },
+    {
+      "alert_type": "Expect Delays",
       "tier": 0
     }
   ],
@@ -277,6 +287,58 @@
       "expected": "disrupted"
     },
     {
+      "alert_types": [
+        "Reroute"
+      ],
+      "floor": 2,
+      "expected": "normal"
+    },
+    {
+      "alert_types": [
+        "Stops Skipped"
+      ],
+      "floor": 2,
+      "expected": "normal"
+    },
+    {
+      "alert_types": [
+        "Express to Local"
+      ],
+      "floor": 2,
+      "expected": "normal"
+    },
+    {
+      "alert_types": [
+        "Expect Delays"
+      ],
+      "floor": 2,
+      "expected": "normal"
+    },
+    {
+      "alert_types": [
+        "Delays",
+        "Reroute"
+      ],
+      "floor": 2,
+      "expected": "normal"
+    },
+    {
+      "alert_types": [
+        "Some Delays",
+        "Suspended"
+      ],
+      "floor": 2,
+      "expected": "suspended"
+    },
+    {
+      "alert_types": [
+        "Slow Speeds",
+        "Severe Delays"
+      ],
+      "floor": 2,
+      "expected": "disrupted"
+    },
+    {
       "alert_types": [],
       "floor": 1,
       "expected": "normal"
@@ -435,6 +497,244 @@
         "Severe Delays"
       ],
       "floor": 1,
+      "expected": "disrupted"
+    },
+    {
+      "alert_types": [
+        "Reroute"
+      ],
+      "floor": 1,
+      "expected": "disrupted"
+    },
+    {
+      "alert_types": [
+        "Stops Skipped"
+      ],
+      "floor": 1,
+      "expected": "disrupted"
+    },
+    {
+      "alert_types": [
+        "Express to Local"
+      ],
+      "floor": 1,
+      "expected": "disrupted"
+    },
+    {
+      "alert_types": [
+        "Expect Delays"
+      ],
+      "floor": 1,
+      "expected": "normal"
+    },
+    {
+      "alert_types": [
+        "Delays",
+        "Reroute"
+      ],
+      "floor": 1,
+      "expected": "disrupted"
+    },
+    {
+      "alert_types": [
+        "Some Delays",
+        "Suspended"
+      ],
+      "floor": 1,
+      "expected": "suspended"
+    },
+    {
+      "alert_types": [
+        "Slow Speeds",
+        "Severe Delays"
+      ],
+      "floor": 1,
+      "expected": "disrupted"
+    }
+  ],
+  "published": [
+    {
+      "alert_types": [],
+      "expected": "normal"
+    },
+    {
+      "alert_types": [
+        "Delays"
+      ],
+      "expected": "disrupted"
+    },
+    {
+      "alert_types": [
+        "Some Delays"
+      ],
+      "expected": "disrupted"
+    },
+    {
+      "alert_types": [
+        "Slow Speeds"
+      ],
+      "expected": "disrupted"
+    },
+    {
+      "alert_types": [
+        "Severe Delays"
+      ],
+      "expected": "disrupted"
+    },
+    {
+      "alert_types": [
+        "Suspended"
+      ],
+      "expected": "suspended"
+    },
+    {
+      "alert_types": [
+        "No Trains"
+      ],
+      "expected": "suspended"
+    },
+    {
+      "alert_types": [
+        "No Uptown Service"
+      ],
+      "expected": "suspended"
+    },
+    {
+      "alert_types": [
+        "Part Suspended"
+      ],
+      "expected": "normal"
+    },
+    {
+      "alert_types": [
+        "Trains Rerouted"
+      ],
+      "expected": "normal"
+    },
+    {
+      "alert_types": [
+        "Delays",
+        "Severe Delays"
+      ],
+      "expected": "disrupted"
+    },
+    {
+      "alert_types": [
+        "Delays",
+        "Slow Speeds"
+      ],
+      "expected": "disrupted"
+    },
+    {
+      "alert_types": [
+        "Suspended",
+        "Delays"
+      ],
+      "expected": "suspended"
+    },
+    {
+      "alert_types": [
+        "Suspended",
+        "Severe Delays"
+      ],
+      "expected": "suspended"
+    },
+    {
+      "alert_types": [
+        "Severe Delays",
+        "Trains Rerouted"
+      ],
+      "expected": "disrupted"
+    },
+    {
+      "alert_types": [
+        "Planned - Track Maintenance"
+      ],
+      "expected": "normal"
+    },
+    {
+      "alert_types": [
+        "Planned - Track Maintenance",
+        "Delays"
+      ],
+      "expected": "disrupted"
+    },
+    {
+      "alert_types": [
+        "Planned - Track Maintenance",
+        "Severe Delays"
+      ],
+      "expected": "disrupted"
+    },
+    {
+      "alert_types": [
+        "Station Notice"
+      ],
+      "expected": "normal"
+    },
+    {
+      "alert_types": [
+        "Information",
+        "Station Notice"
+      ],
+      "expected": "normal"
+    },
+    {
+      "alert_types": [
+        "Brand New Mystery Type"
+      ],
+      "expected": "normal"
+    },
+    {
+      "alert_types": [
+        "Brand New Mystery Type",
+        "Severe Delays"
+      ],
+      "expected": "disrupted"
+    },
+    {
+      "alert_types": [
+        "Reroute"
+      ],
+      "expected": "normal"
+    },
+    {
+      "alert_types": [
+        "Stops Skipped"
+      ],
+      "expected": "normal"
+    },
+    {
+      "alert_types": [
+        "Express to Local"
+      ],
+      "expected": "normal"
+    },
+    {
+      "alert_types": [
+        "Expect Delays"
+      ],
+      "expected": "normal"
+    },
+    {
+      "alert_types": [
+        "Delays",
+        "Reroute"
+      ],
+      "expected": "disrupted"
+    },
+    {
+      "alert_types": [
+        "Some Delays",
+        "Suspended"
+      ],
+      "expected": "suspended"
+    },
+    {
+      "alert_types": [
+        "Slow Speeds",
+        "Severe Delays"
+      ],
       "expected": "disrupted"
     }
   ]

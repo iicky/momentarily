@@ -548,6 +548,43 @@ def test_episode_scorecard_matches_the_verified_oracle() -> None:
     assert card["recovery"]["n_scored"] == 1
 
 
+def test_published_arm_is_graded_on_its_own_rule_not_the_severe_truth() -> None:
+    """A badge showing a plain-delay episode is the published rule working, not
+    a false alarm: with the published-rule episodes supplied, that episode is a
+    detection, while recovery still grades on the severe-only episodes."""
+    severe = {("A", g(2)): "disrupted", ("A", g(3)): "disrupted"}
+    # B carries a plain Delays alert g6..g7: normal under the severe truth,
+    # disrupted under the published rule.
+    published = {**severe, ("B", g(6)): "disrupted", ("B", g(7)): "disrupted"}
+    severe_eps = extract_episodes(severe, {}, window_start=g(0), window_end=g(11))
+    published_eps = extract_episodes(published, {}, window_start=g(0), window_end=g(11))
+    predictions = [
+        _pred("A", g(2), "disrupted"),
+        _pred("A", g(3), "disrupted"),
+        _pred("B", g(6), "disrupted"),
+        _pred("B", g(7), "disrupted"),
+    ]
+
+    def lookup(
+        _route: str, _state: str, _cause: str
+    ) -> tuple[list[int], list[float] | None, tuple[float, float] | None] | None:
+        return None
+
+    common: dict[str, Any] = {"window_start": g(0), "window_end": g(11)}
+    on_severe = episode_scorecard(severe_eps, predictions, {}, lookup, **common)
+    assert on_severe["false_alarms"]["n_false_alarm"] == 1
+    assert "published_truth" not in on_severe
+
+    card = episode_scorecard(
+        severe_eps, predictions, {}, lookup, published_truth_eps=published_eps, **common
+    )
+    assert card["false_alarms"]["n_false_alarm"] == 0
+    assert card["onset_latency"]["n_detected"] == 2
+    assert card["n_truth_episodes"] == 1  # the severe population recovery grades on
+    assert card["published_truth"]["n_truth_episodes"] == 2
+    assert card["published_truth"]["rule_versions"] == [1]
+
+
 def test_episode_scorecard_forwards_a_causal_baseline_to_the_shadow_recovery_arm() -> (
     None
 ):

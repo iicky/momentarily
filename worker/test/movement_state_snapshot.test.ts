@@ -80,23 +80,46 @@ describe('buildSnapshot: alert-graded published condition', () => {
     expect(a.condition_entered_at).toBe(NOW - 3600);
   });
 
-  test('a sub-floor alert (ordinary Delays) grades normal', () => {
+  test('an ordinary Delays alert publishes disrupted', () => {
     const snaps = deriveRouteSnapshots(payload(entity({ id: 'a', alertType: 'Delays', route: 'A' })), NOW);
     const snap = buildSnapshot({
       generatedAt: NOW,
       alertsFreshness: NOW,
       routeSnapshots: snaps,
-      rolls: { A: roll('disrupted', { publishedCondition: 'normal', conditionEnteredAt: NOW - 1800 }) },
+      rolls: { A: roll('normal', { publishedCondition: 'disrupted', conditionEnteredAt: NOW - 1800 }) },
       trainedParams: null,
       tickSeconds: TICK_SECONDS,
       vehicleFreshFeeds: [],
       vehicleExpectedFeeds: [],
     });
     const a = snap.route_status.A!;
-    // Tier-1 alerts are below the canonical severe-only floor → normal.
-    expect(a.condition).toBe('normal');
+    // A plain delay alert is a published delay, though below the severe floor
+    // the model truth uses; the contract's state for it is 'disrupted'.
+    expect(a.condition).toBe('disrupted');
     expect(a.condition_source).toBe('alerts');
     expect(a.condition_entered_at).toBe(NOW - 1800);
+  });
+
+  test('a reroute or skipped-stops alert still publishes normal', () => {
+    const snaps = deriveRouteSnapshots(
+      payload(
+        entity({ id: 'a', alertType: 'Reroute', route: 'A' }),
+        entity({ id: 'b', alertType: 'Stops Skipped', route: 'B' }),
+      ),
+      NOW,
+    );
+    const snap = buildSnapshot({
+      generatedAt: NOW,
+      alertsFreshness: NOW,
+      routeSnapshots: snaps,
+      rolls: { A: roll('normal'), B: roll('normal') },
+      trainedParams: null,
+      tickSeconds: TICK_SECONDS,
+      vehicleFreshFeeds: [],
+      vehicleExpectedFeeds: [],
+    });
+    expect(snap.route_status.A!.condition).toBe('normal');
+    expect(snap.route_status.B!.condition).toBe('normal');
   });
 
   test('a suspension alert grades suspended', () => {
@@ -193,24 +216,29 @@ describe('buildSnapshot: alert-graded published condition', () => {
     expect(a.condition_entered_at).toBeNull();
   });
 
-  test('lines_disrupted_count reflects the alert-graded conditions', () => {
+  test('lines_disrupted_count reflects the published alert conditions', () => {
     const snaps = deriveRouteSnapshots(
-      payload(entity({ id: 'a', alertType: 'Suspended', route: 'A' }), entity({ id: 'b', alertType: 'Delays', route: 'B' })),
+      payload(
+        entity({ id: 'a', alertType: 'Suspended', route: 'A' }),
+        entity({ id: 'b', alertType: 'Delays', route: 'B' }),
+        entity({ id: 'c', alertType: 'Reroute', route: 'C' }),
+      ),
       NOW,
     );
     const snap = buildSnapshot({
       generatedAt: NOW,
       alertsFreshness: NOW,
       routeSnapshots: snaps,
-      rolls: { A: roll('normal'), B: roll('normal') },
+      rolls: { A: roll('normal'), B: roll('normal'), C: roll('normal') },
       trainedParams: null,
       tickSeconds: TICK_SECONDS,
       vehicleFreshFeeds: [],
       vehicleExpectedFeeds: [],
     });
     expect(snap.route_status.A!.condition).toBe('suspended');
-    expect(snap.route_status.B!.condition).toBe('normal'); // ordinary Delays is sub-floor
-    expect(snap.system.lines_disrupted_count).toBe(1); // A counted, B normal
+    expect(snap.route_status.B!.condition).toBe('disrupted'); // a plain delay
+    expect(snap.route_status.C!.condition).toBe('normal'); // a reroute
+    expect(snap.system.lines_disrupted_count).toBe(2); // A and B counted, C normal
   });
 
   test('a route present only in movementStates.regimes is not disrupted off movement', () => {
@@ -237,7 +265,7 @@ describe('buildSnapshot: alert-graded published condition', () => {
 
 describe('buildSnapshot: service_condition (supply axis)', () => {
   test('publishes the service regime state, independent of the movement condition', () => {
-    const snaps = deriveRouteSnapshots(payload(entity({ id: 'a', alertType: 'Delays', route: 'A' })), NOW);
+    const snaps = deriveRouteSnapshots(payload(entity({ id: 'a', alertType: 'Reroute', route: 'A' })), NOW);
     const snap = buildSnapshot({
       generatedAt: NOW,
       alertsFreshness: NOW,

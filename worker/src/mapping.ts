@@ -72,10 +72,33 @@ export function categoryForLabel(label: string): AlertCategory {
  * src/momentarily/mapping.py CANONICAL_SEVERITY_FLOOR (truth_version 2): at
  * floor 2, only Severe Delays (tier 2) and suspensions (tier 3) count, so
  * chronic minor delays and reroutes (tier 1) and planned work (tier 0) read
- * normal. This is the SAME definition training/review.py grades the published
- * condition against.
+ * normal. This is the MODEL truth training/review.py grades the HMM regime and
+ * fits the recovery climatology against; the published condition adds the plain
+ * delay types below on top of it (derivePublishedAlertState).
  */
 export const CANONICAL_SEVERITY_FLOOR = 2;
+
+/**
+ * Plain delay alert types that make the PUBLISHED condition read disrupted even
+ * though they sit below CANONICAL_SEVERITY_FLOOR. Exact match: service changes
+ * (reroutes, skipped stops, express-to-local), planned work and advisory-only
+ * types such as "Expect Delays" are deliberately absent. Hand-port of
+ * src/momentarily/mapping.py DELAY_ALERT_TYPES (that file explains each
+ * exclusion), pinned by tests/fixtures/parity_graded_state.json.
+ */
+export const DELAY_ALERT_TYPES: Readonly<Record<string, true>> = {
+  Delays: true,
+  'Some Delays': true,
+  'Slow Speeds': true,
+};
+
+/**
+ * Version of the published-condition rule, stamped on every v1/predictions row
+ * (published_rule) so a review window straddling a rule change is labelled
+ * rather than graded as one arm. 1 = severe-only; 2 = plus DELAY_ALERT_TYPES.
+ * Mirrors src/momentarily/mapping.py PUBLISHED_RULE_VERSION.
+ */
+export const PUBLISHED_RULE_VERSION = 2;
 
 // Exact-match severity mapping — a faithful port of the buckets in
 // src/momentarily/mapping.py coarse_status's ALERT_TYPE_TO_STATUS table,
@@ -151,4 +174,22 @@ export function deriveGradedMtaState(
   if (tiers.some((t) => t === 3)) return 'suspended';
   if (tiers.some((t) => t >= floor)) return 'disrupted';
   return 'normal';
+}
+
+/**
+ * The public route_status.condition rule from a route-tick's active
+ * non-planned alert_types: the canonical severe-only grade, plus any plain
+ * delay alert (DELAY_ALERT_TYPES) reading disrupted. A suspension still wins;
+ * reroutes and other tier-1 service changes stay normal. A 1:1 port of
+ * training/recovery_baseline.py published_alert_state, pinned by
+ * tests/fixtures/parity_graded_state.json.
+ */
+export function derivePublishedAlertState(
+  alertTypes: readonly string[],
+): 'normal' | 'disrupted' | 'suspended' {
+  const state = deriveGradedMtaState(alertTypes, CANONICAL_SEVERITY_FLOOR);
+  if (state === 'normal' && alertTypes.some((t) => DELAY_ALERT_TYPES[t] === true)) {
+    return 'disrupted';
+  }
+  return state;
 }

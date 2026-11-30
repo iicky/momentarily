@@ -135,8 +135,40 @@ def severity_tier(alert_type: str | None) -> int:
 # read "normal", so planned windows are a deterministic schedule overlay rather
 # than stochastic disruption episodes. floor=1 is the legacy breadth truth,
 # retained only as a labeled sensitivity. Bump TRUTH_VERSION on any change here.
+#
+# This is the MODEL truth: the regime confusion, the HMM severity diagnostics,
+# and the recovery-climatology population all grade or fit against it. It is no
+# longer what the public route_status.condition publishes — see
+# PUBLISHED_RULE_VERSION below. The published rule moved (plain delay alerts now
+# read disrupted) without this truth moving, and TRUTH_VERSION stays 2 on
+# purpose: the journal's 2026-09-03 and 2026-09-05 entries measured that folding
+# tier-1 alerts into the regime truth lets EM re-discover ordinary Delays (~17x
+# the severe mass) and hides the genuine severe under-call behind deliberate
+# filtering. Neither finding depends on what the badge shows, so the model truth
+# keeps its floor and the published arm is graded against its own rule instead.
 CANONICAL_SEVERITY_FLOOR = 2
 TRUTH_VERSION = 2
+
+# --- Published-condition rule --------------------------------------------------
+# The public route_status.condition reads "disrupted" for any active non-planned
+# alert of tier >= CANONICAL_SEVERITY_FLOOR (Severe Delays) OR of one of these
+# plain delay types, and "suspended" at tier 3; everything else reads "normal".
+# Exact alert_type match, so these are deliberately NOT here:
+#   - service changes (Reroute, Stops Skipped, Express to Local, Part Suspended,
+#     Reduced Service, ...): no published state describes a reroute, so they
+#     keep reading normal and carry only on the category axis;
+#   - planned work (lmm:planned_work:*, "Planned - ..."): excluded upstream from
+#     disruptive_types, and tier 0 regardless;
+#   - advisory-only types such as "Expect Delays" (the seasonal Staten Island
+#     leaf notice, posted as planned work): a warning, not a reported delay.
+# worker/src/mapping.ts DELAY_ALERT_TYPES is the hand-ported other half, pinned
+# by tests/fixtures/parity_graded_state.json. Bump PUBLISHED_RULE_VERSION on any
+# change to the rule: the Worker stamps it on every v1/predictions row so a
+# review window straddling a rule change is labelled rather than graded as one.
+#   1 — severe-only (the canonical model truth at floor 2), 2026-09-14 onward
+#   2 — 1 plus the plain delay types below
+DELAY_ALERT_TYPES: frozenset[str] = frozenset({"Delays", "Some Delays", "Slow Speeds"})
+PUBLISHED_RULE_VERSION = 2
 
 # The floor the SERVING path applies to the alerts it counts into the HMM
 # observation: 1, i.e. none — every non-planned alert counts, tier-1 included.

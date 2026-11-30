@@ -245,14 +245,15 @@ class RouteStatus(BaseModel):
 
     route_id: str
     alerts: list[str] = []
-    # Severity axis — the published current state, severity-graded from the alert
-    # feed. The Worker publisher sets it via the canonical severe-only rule
-    # (review.derive_graded_mta_state at CANONICAL_SEVERITY_FLOOR) — the SAME
-    # definition the review grades as truth: normal / disrupted / suspended, plus
-    # "not_scheduled" for a planned "No Scheduled Service" alert and "unknown"
-    # only when the alert feed is stale or unparsed. Movement and the HMM no
-    # longer assert this; the HMM read lives on as the shadow (inference.condition)
-    # and cause (category) axes.
+    # Severity axis — the published current state, read from the alert feed. The
+    # Worker publisher sets it via the published-condition rule
+    # (recovery_baseline.published_alert_state, mapping.PUBLISHED_RULE_VERSION):
+    # suspended on a suspension, disrupted on Severe Delays or a plain delay
+    # alert (mapping.DELAY_ALERT_TYPES), else normal — the rule the review grades
+    # the published arm against — plus "not_scheduled" for a planned "No
+    # Scheduled Service" alert and "unknown" only when the alert feed is stale or
+    # unparsed. Movement and the HMM no longer assert this; the HMM read lives
+    # on as the shadow (inference.condition) and cause (category) axes.
     #   "normal" | "disrupted" | "suspended" | "not_scheduled" | "unknown"
     condition: str = "unknown"
     # Where `condition` came from. The Worker publisher emits "alerts" (the

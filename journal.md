@@ -12046,3 +12046,42 @@ health record names the active writer (`live_objects_writer`). A re-armed
 alarm now fires at once instead of on the next 15 s grid instant, so switching
 back on leaves at most one cron interval without a live write. Procedure in
 worker/README.md, "Turning the live publisher off".
+
+## 2026-12-07 live-writer-marker
+
+origin: agent
+
+Release review round 11 found that the `LIVE_PUBLISHER` switch did not stop
+the 15 s publisher at once. Cloudflare's rule
+(https://developers.cloudflare.com/durable-objects/deployments/durable-objects-code-updates/):
+"By default, Durable Objects defer code updates for up to 300 seconds (5
+minutes) to give in-flight requests time to finish. An active object can keep
+running its current code until it hibernates or reaches this delay." An
+active `LiveClock` kept its old code and its old `env` ("on") and kept
+publishing beside the new "off" minute run. The reverse flip could leave no
+writer for about 2 minutes, and the watchdog `MinuteClock` runs the minute body
+with its own, possibly old, `env` too.
+
+Wrangler finding: the pinned Wrangler 4.90.1 cannot set an immediate update.
+Its bundle has no `code_update_strategy` handling (a
+`[durable_objects.code_update_strategy]` table is silently ignored by
+`wrangler deploy --dry-run`), and `--durable-objects-code-update-mode immediate`
+fails with "Unknown arguments". The CI deploy job runs the same
+`wrangler deploy`, so it would not honour either. Neither is used.
+
+Fix: the writer is a shared R2 marker, `state/live_writer.json` (`writer`,
+`epoch`, `fenced`), and only the cron's control step changes it, because a
+Cron Trigger always runs the new code and `env`. On a flip it bumps the epoch
+by etag CAS and rewrites both live objects for the new writer. Every publisher
+of any version reads the marker between a `head` and a put conditional on that
+head's etag. Each object now ends with `writer` and `writer_epoch`, so the
+handover rewrite changes the bytes and the etag (an R2 etag is the body's MD5).
+A publish that passed its check before a handover therefore cannot land after
+it. `LiveClock` follows the marker, not its `env`. The same cron arms it at once
+on a flip back, so the gap is at most one cron minute either way. A lease left
+by a tick killed in a restart no longer holds up the next wake. The staleness
+check reads `writer` and allows 420 s for minute-run trains.
+
+Cost of the marker reads, at R2 Class B overage ($0.36 per million): about
+650,000 a month (3 a live tick, 3 a cron minute), about $0.23, inside the
+10 million Class B reads R2 includes each month.

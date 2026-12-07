@@ -20,7 +20,7 @@ import { gunzipSync } from 'node:zlib';
 
 import { build } from 'esbuild';
 import { Miniflare } from 'miniflare';
-import type { MiniflareOptions } from 'miniflare';
+import type { MiniflareOptions, WorkerOptions } from 'miniflare';
 import { afterEach, beforeAll, describe, expect, test } from 'vitest';
 
 import { FEEDS, TRIP_UPDATE_FEEDS } from '../src/fetch';
@@ -124,8 +124,10 @@ async function redeploy(m: Miniflare, vars: Record<string, string>, persist: str
   await harness(m, `offset?ms=${BASE + 4_000 - Date.now()}`);
 }
 
-async function harness<T = Record<string, unknown>>(m: Miniflare, path: string): Promise<T> {
-  const res = await m.dispatchFetch(`http://worker/harness/${path}`);
+/** A harness hook, on the first Worker or on the Worker named `worker`. */
+async function harness<T = Record<string, unknown>>(m: Miniflare, path: string, worker?: string): Promise<T> {
+  const url = `http://worker/harness/${path}`;
+  const res = worker === undefined ? await m.dispatchFetch(url) : await (await m.getWorker(worker)).fetch(url);
   expect(res.status, path).toBe(200);
   return (await res.json()) as T;
 }
@@ -136,7 +138,7 @@ interface LiveState {
   lease: LiveLease | null;
 }
 
-const state = (m: Miniflare): Promise<LiveState> => harness<LiveState>(m, 'state');
+const state = (m: Miniflare, worker?: string): Promise<LiveState> => harness<LiveState>(m, 'state', worker);
 
 interface Published {
   etag: string;
@@ -301,7 +303,7 @@ describe('LiveClock', () => {
   }, 60_000);
 });
 
-describe('LIVE_PUBLISHER: the forward-revert switch', () => {
+describe('LIVE_PUBLISHER and the shared writer marker', () => {
   const OFF = { LIVE_PUBLISHER: 'off' };
   const ON = { LIVE_PUBLISHER: 'on' };
   /** A 5-minute boundary's cron instant near the real clock, and a minute off it. */
@@ -313,14 +315,31 @@ describe('LIVE_PUBLISHER: the forward-revert switch', () => {
     if (dir !== null) rmSync(dir, { recursive: true, force: true });
     dir = null;
   });
-  const persistDir = (): string => {
-    dir = mkdtempSync(join(tmpdir(), 'live-switch-'));
-    return dir;
-  };
 
-  /** Run the cron for `scheduledMs` and return its health record's writer. */
-  async function cron(m: Miniflare, scheduledMs: number): Promise<string> {
-    await (await m.getWorker()).scheduled({ scheduledTime: new Date(scheduledMs), cron: '* * * * *' });
+  /**
+   * Two deployed versions of the Worker at once, sharing one R2 bucket: the
+   * deferred-update case. `old` is a Durable Object still on the previous
+   * deploy's code and env; `new` is what a Cron Trigger runs after the deploy.
+   */
+  async function startTwo(oldVars: Record<string, string>, newVars: Record<string, string>): Promise<Miniflare> {
+    const version = (name: string, vars: Record<string, string>): WorkerOptions => ({
+      name,
+      modules: true,
+      script,
+      compatibilityDate: '2024-12-30',
+      durableObjects: { LIVE_CLOCK: { className: 'HarnessLiveClock', useSQLite: true } },
+      r2Buckets: { MOMENTARILY: 'shared' },
+      bindings: vars,
+      outboundService: answerUpstream,
+    });
+    mf = new Miniflare({ workers: [version('old', oldVars), version('new', newVars)] });
+    for (const name of ['old', 'new']) await harness(mf, `offset?ms=${BASE + 4_000 - Date.now()}`, name);
+    return mf;
+  }
+
+  /** Run `worker`'s cron for `scheduledMs` and return its health record's writer. */
+  async function cron(m: Miniflare, scheduledMs: number, worker?: string): Promise<string> {
+    await (await m.getWorker(worker)).scheduled({ scheduledTime: new Date(scheduledMs), cron: '* * * * *' });
     const r2 = await m.getR2Bucket('MOMENTARILY');
     const listed = await r2.list({ prefix: 'archive/health/' });
     const key = listed.objects.map((o) => o.key).find((k) => k.includes(`/${scheduledMs / 1000}-`));
@@ -328,31 +347,26 @@ describe('LIVE_PUBLISHER: the forward-revert switch', () => {
     return (JSON.parse(await (await r2.get(key!))!.text()) as { live_objects_writer: string }).live_objects_writer;
   }
 
-  /** Whether each live object changed since `before`. */
-  async function rewritten(m: Miniflare, before: Record<string, Published | null>): Promise<Record<string, boolean>> {
-    const after = await published(m);
-    return Object.fromEntries(LIVE_KEYS.map((key) => [key, after[key]?.etag !== before[key]?.etag]));
+  /** Each live object's observed_at: it moves only when a writer publishes (a fence keeps it). */
+  async function stamps(m: Miniflare): Promise<Record<string, number | null>> {
+    const objects = await published(m);
+    return Object.fromEntries(LIVE_KEYS.map((key) => [key, objects[key]?.observedAt ?? null]));
   }
 
-  test('off: the minute run writes both objects on their old cadence; the live publisher writes nothing, clears its alarm, and the cron does not re-arm it', async () => {
-    const m = await start(OFF);
-    await harness(m, `set-alarm?at=${BASE + 11_000}`);
-    await harness(m, 'alarm');
-    expect((await state(m)).alarm).toBeNull();
-    expect(upstream.gtfsrtRequests).toBe(0);
-    expect(await published(m)).toEqual({ 'v1/arrivals.json': null, 'v1/trains.json': null });
-
-    expect(await cron(m, BOUNDARY_MS)).toBe('minute_run');
-    expect((await state(m)).alarm).toBeNull();
-    const boundary = await published(m);
-    for (const key of LIVE_KEYS) expect(boundary[key], key).toMatchObject({ cacheControl: 'public, max-age=5' });
-
-    await sleep(1_100); // observed_at has 1 s resolution
-    expect(await cron(m, OFF_BOUNDARY_MS)).toBe('minute_run');
-    // Arrivals every minute, trains on the 5-minute boundary only.
-    expect(await rewritten(m, boundary)).toEqual({ 'v1/arrivals.json': true, 'v1/trains.json': false });
-    expect((await state(m)).alarm).toBeNull();
-  }, 60_000);
+  /** The writer and epoch each live object's body names. */
+  async function bodyWriters(m: Miniflare): Promise<Record<string, unknown>> {
+    const r2 = await m.getR2Bucket('MOMENTARILY');
+    const out: Record<string, unknown> = {};
+    for (const key of LIVE_KEYS) {
+      const body = JSON.parse(await (await r2.get(key))!.text()) as { writer: string; writer_epoch: number };
+      out[key] = { writer: body.writer, epoch: body.writer_epoch };
+    }
+    return out;
+  }
+  const both = (writer: string, epoch: number) => ({
+    'v1/arrivals.json': { writer, epoch },
+    'v1/trains.json': { writer, epoch },
+  });
 
   test('on: the minute run writes neither object and says the live publisher is the writer', async () => {
     const m = await start(ON);
@@ -360,42 +374,84 @@ describe('LIVE_PUBLISHER: the forward-revert switch', () => {
     expect(await published(m)).toEqual({ 'v1/arrivals.json': null, 'v1/trains.json': null });
   }, 60_000);
 
-  test('flipped off: the next wake writes nothing and stops, and the first minute run after the deploy writes both', async () => {
-    const persist = persistDir();
-    const m = await start(ON, persist);
-    await harness(m, 'alarm');
-    const before = await published(m);
-    for (const key of LIVE_KEYS) expect(before[key], key).not.toBeNull();
-    expect((await state(m)).alarm).not.toBeNull();
-
-    await redeploy(m, OFF, persist);
-    const requests = upstream.gtfsrtRequests;
-    await harness(m, 'alarm'); // the stored alarm fires once more, on the new code
-    expect(upstream.gtfsrtRequests).toBe(requests);
-    expect(await rewritten(m, before)).toEqual({ 'v1/arrivals.json': false, 'v1/trains.json': false });
+  test('off: once the cron takes the marker, the minute run writes both objects on their old cadence, and a live wake writes nothing and clears its alarm', async () => {
+    const m = await start(OFF);
+    expect(await cron(m, BOUNDARY_MS)).toBe('minute_run');
+    const boundary = await stamps(m);
+    for (const key of LIVE_KEYS) expect(boundary[key], key).not.toBeNull();
+    expect(await bodyWriters(m)).toEqual(both('minute_run', 1));
     expect((await state(m)).alarm).toBeNull();
 
-    await sleep(1_100);
-    expect(await cron(m, BOUNDARY_MS)).toBe('minute_run');
-    expect(await rewritten(m, before)).toEqual({ 'v1/arrivals.json': true, 'v1/trains.json': true });
+    await harness(m, `set-alarm?at=${BASE + 11_000}`);
+    const requests = upstream.gtfsrtRequests;
+    await harness(m, 'alarm');
+    expect((await state(m)).alarm).toBeNull();
+    expect(upstream.gtfsrtRequests).toBe(requests);
+    expect(await stamps(m)).toEqual(boundary);
+
+    await sleep(1_100); // observed_at has 1 s resolution
+    expect(await cron(m, OFF_BOUNDARY_MS)).toBe('minute_run');
+    // Arrivals every minute, trains on the 5-minute boundary only.
+    const next = await stamps(m);
+    expect(next['v1/arrivals.json']).toBeGreaterThan(boundary['v1/arrivals.json']!);
+    expect(next['v1/trains.json']).toBe(boundary['v1/trains.json']);
   }, 60_000);
 
-  test('flipped on: the first minute run after the deploy writes neither object and arms an alarm due at once, whose wake writes both', async () => {
-    const persist = persistDir();
-    const m = await start(OFF, persist);
-    expect(await cron(m, BOUNDARY_MS)).toBe('minute_run');
-    const before = await published(m);
-    for (const key of LIVE_KEYS) expect(before[key], key).not.toBeNull();
-
-    await redeploy(m, ON, persist);
-    expect(await cron(m, OFF_BOUNDARY_MS)).toBe('live_clock');
-    expect(await rewritten(m, before)).toEqual({ 'v1/arrivals.json': false, 'v1/trains.json': false });
-    const armed = await state(m);
-    expect(armed.alarm).not.toBeNull();
-    expect(armed.alarm).toBeLessThanOrEqual(armed.now);
+  test('an off deploy while the object still runs the old "on" version: after the new minute run takes the marker, the old object\'s next wake fetches nothing, writes nothing and clears its alarm', async () => {
+    const m = await startTwo(ON, OFF);
+    await harness(m, 'alarm', 'old');
+    const live = await stamps(m);
+    expect(await bodyWriters(m)).toEqual(both('live_clock', 0));
 
     await sleep(1_100);
+    expect(await cron(m, BOUNDARY_MS, 'new')).toBe('minute_run');
+    const minute = await stamps(m);
+    for (const key of LIVE_KEYS) expect(minute[key], key).toBeGreaterThan(live[key]!);
+    expect(await bodyWriters(m)).toEqual(both('minute_run', 1));
+    expect((await state(m, 'old')).alarm).not.toBeNull(); // it re-armed itself before the deploy
+
+    await sleep(1_100);
+    const requests = upstream.gtfsrtRequests;
+    await harness(m, 'alarm', 'old');
+    expect(upstream.gtfsrtRequests).toBe(requests);
+    expect(await stamps(m)).toEqual(minute);
+    expect((await state(m, 'old')).alarm).toBeNull();
+  }, 60_000);
+
+  test('an on deploy while the object still runs the old "off" version: the first new cron hands the marker back, the minute run stops, and the old object arms at once and publishes', async () => {
+    const m = await startTwo(OFF, ON);
+    expect(await cron(m, BOUNDARY_MS, 'old')).toBe('minute_run');
+    const minute = await stamps(m);
+
+    await sleep(1_100);
+    expect(await cron(m, OFF_BOUNDARY_MS, 'new')).toBe('live_clock');
+    expect(await stamps(m)).toEqual(minute); // the minute run published nothing
+    expect(await bodyWriters(m)).toEqual(both('live_clock', 2));
+
+    // The same cron's re-arm request reaches the object on its old code.
+    await harness(m, 'ensure', 'old');
+    const armed = await state(m, 'old');
+    expect(armed.alarm).not.toBeNull();
+    expect(armed.alarm).toBeLessThanOrEqual(armed.now);
+    await harness(m, 'alarm', 'old');
+    const live = await stamps(m);
+    for (const key of LIVE_KEYS) expect(live[key], key).toBeGreaterThan(minute[key]!);
+    expect(await bodyWriters(m)).toEqual(both('live_clock', 2));
+  }, 60_000);
+
+  test('a lease left by a tick killed in a restart does not hold up the next wake', async () => {
+    dir = mkdtempSync(join(tmpdir(), 'live-lease-'));
+    const m = await start(ON, dir);
+    const { entered, release } = holdFirst(TRIP_UPDATE_FEEDS[0]![1]);
+    const killed = harness(m, 'alarm').catch(() => null);
+    await entered;
+    expect((await state(m)).lease).not.toBeNull();
+
+    await redeploy(m, ON, dir);
     await harness(m, 'alarm');
-    expect(await rewritten(m, before)).toEqual({ 'v1/arrivals.json': true, 'v1/trains.json': true });
+    for (const key of LIVE_KEYS) expect((await stamps(m))[key], key).not.toBeNull();
+    expect((await state(m)).lease).toBeNull();
+    release();
+    await killed;
   }, 60_000);
 });

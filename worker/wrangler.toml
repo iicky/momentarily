@@ -38,11 +38,15 @@ class_name = "LiveClock"
 tag = "v2"
 new_sqlite_classes = ["LiveClock"]
 
-# Forward-revert switch for the live publisher. "off": the cron stops re-arming
-# LiveClock, its alarm deletes itself and publishes nothing, and the minute run
-# publishes v1/arrivals.json (every minute) and v1/trains.json (every 5-minute
-# tick) as before LiveClock existed. Flip and deploy; a rollback cannot cross
-# migration v2 (worker/README.md, "Turning the live publisher off").
+# Forward-revert switch for the live publisher. Read only by the cron's control
+# step, which records it in the shared marker state/live_writer.json; every
+# publisher, of any deployed version, follows the marker. "off": the cron hands
+# v1/arrivals.json and v1/trains.json to the minute run (arrivals every minute,
+# trains every 5-minute tick, as before LiveClock), and LiveClock deletes its
+# alarm and publishes nothing. Flip and deploy; a rollback cannot cross
+# migration v2 (worker/README.md, "Turning the live publisher off"). No
+# [durable_objects] code_update_strategy here: Wrangler 4.90.1 neither reads
+# that key nor accepts its CLI flag.
 [vars]
 LIVE_PUBLISHER = "on"
 

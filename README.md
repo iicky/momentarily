@@ -49,7 +49,10 @@ feed didn't decode this tick" apart. When every feed fails, the object is
 left un-rewritten rather than published as a false empty read.
 
 Republished every 15 s, from the same fetch as the arrivals below, with
-`Cache-Control: public, max-age=5`.
+`Cache-Control: public, max-age=5`. Both objects end with `writer` and
+`writer_epoch`: which publisher wrote them (`live_clock`, the 15 s publisher,
+or `minute_run`, the fallback that publishes arrivals every minute and trains
+every five) and its handover count.
 
 ## Arrivals URL
 

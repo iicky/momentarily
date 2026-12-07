@@ -289,7 +289,7 @@ describe('scheduled: the live publisher\'s state in the health record', () => {
   const BOUNDARY_AT = 1_704_067_200;
 
   const counts = (over: Partial<OutcomeCounts> = {}): OutcomeCounts => ({
-    published: 0, newer_stored: 0, no_feed: 0, fenced: 0, failed: 0, ...over,
+    published: 0, newer_stored: 0, not_writer: 0, no_feed: 0, fenced: 0, failed: 0, ...over,
   });
 
   /** A LIVE_CLOCK binding whose object answers /report with `report`. */

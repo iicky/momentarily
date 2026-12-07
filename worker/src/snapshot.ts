@@ -68,7 +68,8 @@ import type {
 } from './state';
 import type { TripLite } from './gtfsrt';
 import type { TrainPosition } from './vehicles';
-import { conditionalPut } from './r2';
+import type { LiveObjectsWriter, LivePublish } from './writer';
+import { ARRIVALS_KEY, TRAINS_KEY, publishLive } from './writer';
 import { DISCLAIMER } from '../../shared/notice';
 
 // Above this, the geometric dwell estimate is uninformative — a trained
@@ -90,18 +91,10 @@ const FAST_ATTACK_PROB = 0.9;
 const MAX_MOVEMENT_STATE_AGE_SEC = 1800;
 
 const SNAPSHOT_KEY = "v1/snapshot.json";
-const TRAINS_KEY = "v1/trains.json";
-const ARRIVALS_KEY = "v1/arrivals.json";
 
 // The 5-minute snapshot's cache policy. s-maxage is kept for a future edge
 // cache; today the Worker serves every read from R2, so only max-age applies.
 const PUBLIC_CACHE_CONTROL = "public, max-age=60, s-maxage=300";
-
-// arrivals.json and trains.json are republished every 15 s by the live
-// publisher (live.ts), so a browser may hold either for 5 s at most: a cached
-// copy can never add more than a third of a publish interval to its age. One
-// constant for both, so the two live objects cannot drift on cache policy.
-export const LIVE_CACHE_CONTROL = "public, max-age=5";
 
 export const SCHEMA_VERSION = "1";
 
@@ -2211,15 +2204,16 @@ export function buildTrains(
  *     partial map is still useful, as long as it says so.
  *
  * Unlike publishSnapshot there's no fatal-violation gate here: TrainPosition
- * has no derived floating-point fields that could go non-finite. An older
- * observation never replaces a newer one (publishLive). Returns false when
- * skipped.
+ * has no derived floating-point fields that could go non-finite. Only the
+ * writer the shared marker names publishes, and an older observation never
+ * replaces a newer one (writer.ts `publishLive`).
  */
 export async function publishTrains(
   bucket: R2Bucket,
   trains: PublishedTrains,
-): Promise<boolean> {
-  return publishLive(bucket, TRAINS_KEY, JSON.stringify(trains), trains.observed_at);
+  writer: LiveObjectsWriter,
+): Promise<LivePublish> {
+  return publishLive(bucket, TRAINS_KEY, trains, writer);
 }
 
 // The v1/arrivals.json artifact's shape — the published per-stop countdown
@@ -2266,15 +2260,6 @@ export function buildArrivals(
 }
 
 /**
- * R2 custom metadata on the live objects (arrivals.json, trains.json): the
- * `observed_at` of the run that published it, readable with a `head`.
- * Metadata, so the object's bytes are the published document alone.
- */
-const LIVE_OBSERVED_AT_METADATA = 'observed_at';
-/** Publish attempts when a concurrent run's write lands between head and put. */
-const LIVE_PUBLISH_ATTEMPTS = 2;
-
-/**
  * Publish arrivals.json alongside (never gating, never gated on) snapshot.json,
  * from the live publisher's 15 s tick (live.ts). The caller owns the fail-soft
  * contract and its two failure shapes, identical to publishTrains:
@@ -2287,44 +2272,15 @@ const LIVE_PUBLISH_ATTEMPTS = 2;
  *     via fresh_feeds/expected_feeds — a partial countdown is still useful, as
  *     long as it says which groups are missing.
  *
- * An older observation never replaces a newer one (publishLive). Returns false
- * when skipped.
+ * Only the writer the shared marker names publishes, and an older observation
+ * never replaces a newer one (writer.ts `publishLive`).
  */
 export async function publishArrivals(
   bucket: R2Bucket,
   arrivals: PublishedArrivals,
-): Promise<boolean> {
-  return publishLive(bucket, ARRIVALS_KEY, JSON.stringify(arrivals), arrivals.observed_at);
-}
-
-/**
- * Write a live object unless the stored copy is at least as new. The write is
- * an etag CAS, skipped when the stored copy's `observed_at` is at or after
- * this one's (a run that fetched earlier but finished later, such as a tick
- * that stalled past its lease). Returns false when skipped. A stored copy
- * without the stamp (published before it existed) counts as older.
- */
-async function publishLive(
-  bucket: R2Bucket,
-  key: string,
-  body: string,
-  observedAt: number,
-): Promise<boolean> {
-  for (let attempt = 0; attempt < LIVE_PUBLISH_ATTEMPTS; attempt++) {
-    const stored = await bucket.head(key);
-    const storedAt = Number(stored?.customMetadata?.[LIVE_OBSERVED_AT_METADATA]);
-    if (Number.isSafeInteger(storedAt) && storedAt >= observedAt) return false;
-    const written = await conditionalPut(
-      bucket,
-      key,
-      body,
-      stored?.etag ?? null,
-      { contentType: "application/json", cacheControl: LIVE_CACHE_CONTROL },
-      { [LIVE_OBSERVED_AT_METADATA]: String(observedAt) },
-    );
-    if (written) return true;
-  }
-  return false;
+  writer: LiveObjectsWriter,
+): Promise<LivePublish> {
+  return publishLive(bucket, ARRIVALS_KEY, arrivals, writer);
 }
 
 // Re-export for the entrypoint to use, no need to import N_STATES directly.

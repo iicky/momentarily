@@ -73,7 +73,9 @@ import {
 import { resolveFeedIdentity } from './gtfs_feed';
 import { Recorder } from './recorder';
 import type { Trigger } from './recorder';
-import { ensureLiveClock, livePublisherOn, readLiveHealth } from './live';
+import { ensureLiveClock, readLiveHealth } from './live';
+import type { LiveObjectsWriter } from './writer';
+import { desiredWriter, readWriter, takeWriter } from './writer';
 import { ALWAYS_HELD, CronLease, HEARTBEAT_MS, claimForCron, minuteSlot, reportCronDone } from './watchdog';
 import type { Lease } from './watchdog';
 import type { TripLite, VehicleLite } from './gtfsrt';
@@ -195,8 +197,9 @@ export interface Env {
   LIVE_CLOCK?: DurableObjectNamespace;
   /**
    * The forward-revert switch for the live publisher (wrangler.toml [vars]).
-   * "off" makes the minute run publish v1/arrivals.json and v1/trains.json
-   * again and stops the live publisher; anything else, or unset, is "on".
+   * "off" hands v1/arrivals.json and v1/trains.json to the minute run;
+   * anything else, or unset, is "on". Read only by the cron's control step,
+   * which records it in the shared writer marker (writer.ts).
    */
   LIVE_PUBLISHER?: string;
 }
@@ -303,11 +306,21 @@ export async function runMinute(
   const failWrite = (key: string): void => {
     writeFailures[key] = (writeFailures[key] ?? 0) + 1;
   };
-  // Which writer owns v1/arrivals.json and v1/trains.json this run: the live
-  // publisher (live.ts, the default) or, with LIVE_PUBLISHER = "off", this
-  // minute run (step 0b and step 6c), exactly as before the live publisher.
-  // One deployment reads one value, so the two never both write.
-  const minuteRunPublishes = !livePublisherOn(env);
+  // Which writer owns v1/arrivals.json and v1/trains.json this run, from the
+  // shared marker (writer.ts), never from this run's own `env`: the watchdog
+  // runs this body with its Durable Object's env, which can be a deploy behind.
+  // The live publisher (live.ts) is the default; with the minute run named
+  // (LIVE_PUBLISHER = "off", applied by the cron's control step) this run
+  // publishes both objects in step 0b and step 6c, as before the live
+  // publisher, and each publish checks the marker again at the write. A
+  // marker that cannot be read publishes nothing.
+  let liveObjectsWriter: LiveObjectsWriter | null = null;
+  try {
+    liveObjectsWriter = (await readWriter(env.MOMENTARILY)).marker.writer;
+  } catch (err) {
+    console.error('writer marker read failed; this run publishes neither live object:', err);
+  }
+  const minuteRunPublishes = liveObjectsWriter === 'minute_run';
   // The live publisher's state for this run's health record (live.ts). Asked
   // now, in parallel with the whole minute, and only awaited at the health
   // write, so it never holds up a stage; it never rejects and gives up after a
@@ -325,7 +338,7 @@ export async function runMinute(
       writeFailures,
       observedAt,
       runId,
-      minuteRunPublishes ? 'minute_run' : 'live_clock',
+      liveObjectsWriter,
       live,
     );
   };
@@ -656,8 +669,9 @@ export async function runMinute(
       const arrivalsRecord = buildArrivals(observedAt, trips, tripUpdateFreshFeeds, TRIP_UPDATE_FEED_NAMES);
       if (minuteRunPublishes) {
         try {
-          if (!(await publishArrivals(env.MOMENTARILY, arrivalsRecord))) {
-            console.warn('arrivals: v1/arrivals.json already holds a newer or concurrent observation; left as it is');
+          const outcome = await publishArrivals(env.MOMENTARILY, arrivalsRecord, 'minute_run');
+          if (outcome !== 'published') {
+            console.warn(`arrivals: v1/arrivals.json not written (${outcome}); left as it is`);
           }
         } catch (err) {
           console.error('arrivals publish failed; leaving v1/arrivals.json unrewritten this tick:', err);
@@ -1313,12 +1327,13 @@ export async function runMinute(
       if (minuteRunPublishes) {
         if (vehicleFreshFeeds.length > 0) {
           try {
-            const published = await publishTrains(
+            const outcome = await publishTrains(
               env.MOMENTARILY,
               buildTrains(observedAt, trainPositions(vehicles), vehicleFreshFeeds, TRIP_UPDATE_FEED_NAMES),
+              'minute_run',
             );
-            if (!published) {
-              console.warn('trains: v1/trains.json already holds a newer or concurrent observation; left as it is');
+            if (outcome !== 'published') {
+              console.warn(`trains: v1/trains.json not written (${outcome}); left as it is`);
             }
           } catch (err) {
             console.error('trains publish failed; leaving v1/trains.json unrewritten this tick:', err);
@@ -1754,9 +1769,19 @@ export default {
   },
 
   async scheduled(event: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
-    // Beside the minute, never ahead of it: re-arm the live publisher's alarm
-    // if it is missing or stale (live.ts), or, with LIVE_PUBLISHER = "off",
-    // nothing. It never throws and gives up after a few seconds.
+    // The control step, first: a Cron Trigger always runs the newly deployed
+    // code and env, so this is the one place LIVE_PUBLISHER moves the shared
+    // writer marker (writer.ts). On a flip it hands the live objects over and
+    // fences them before this minute publishes anything. A failure leaves the
+    // marker as it was; the next minute retries.
+    try {
+      await takeWriter(env.MOMENTARILY, desiredWriter(env), Math.floor(Date.now() / 1000));
+    } catch (err) {
+      console.error('writer: control step failed; the marker is unchanged this minute:', err);
+    }
+    // Then, beside the minute: the live publisher re-arms its alarm, or deletes
+    // it, as the marker says (live.ts). It never throws and gives up after a
+    // few seconds.
     await Promise.all([ensureLiveClock(env), runCron(event.scheduledTime, env, ctx)]);
   },
 } satisfies ExportedHandler<Env>;

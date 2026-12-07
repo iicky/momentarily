@@ -36,6 +36,10 @@ function fakeBucket() {
   let seq = 0;
   return {
     bucket: {
+      async get(key: string) {
+        const rec = store.get(key);
+        return rec ? { etag: rec.etag, customMetadata: rec.customMetadata ?? {}, text: async () => rec.body } : null;
+      },
       async head(key: string) {
         const rec = store.get(key);
         return rec ? { etag: rec.etag, customMetadata: rec.customMetadata ?? {} } : null;
@@ -102,11 +106,11 @@ describe('publishArrivals', () => {
   test('writes to v1/arrivals.json with the live objects\' 5 s browser cache, not the snapshot\'s policy', async () => {
     const { bucket, store } = fakeBucket();
     const arr = buildArrivals(NOW, SAMPLE_TRIPS, ['nqrw'], ['nqrw']);
-    await publishArrivals(bucket, arr);
+    await publishArrivals(bucket, arr, 'live_clock');
 
     const rec = store.get('v1/arrivals.json');
     expect(rec).toBeDefined();
-    expect(JSON.parse(rec!.body)).toEqual(arr);
+    expect(JSON.parse(rec!.body)).toEqual({ ...arr, writer: 'live_clock', writer_epoch: 0 });
     expect(rec!.httpMetadata?.contentType).toBe('application/json');
     // Shorter than snapshot.json (max-age=60, s-maxage=300): republished every 15 s.
     expect(rec!.httpMetadata?.cacheControl).toBe('public, max-age=5');
@@ -118,13 +122,13 @@ describe('publishArrivals', () => {
     const { bucket, store } = fakeBucket();
     const newer = buildArrivals(NOW + 26, SAMPLE_TRIPS, ['nqrw'], ['nqrw']);
     const older = buildArrivals(NOW, SAMPLE_TRIPS, [], ['nqrw']);
-    expect(await publishArrivals(bucket, newer)).toBe(true);
-    expect(await publishArrivals(bucket, older)).toBe(false);
-    expect(JSON.parse(store.get('v1/arrivals.json')!.body)).toEqual(newer);
+    expect(await publishArrivals(bucket, newer, 'live_clock')).toBe('published');
+    expect(await publishArrivals(bucket, older, 'live_clock')).toBe('newer_stored');
+    expect(JSON.parse(store.get('v1/arrivals.json')!.body)).toEqual({ ...newer, writer: 'live_clock', writer_epoch: 0 });
     // A later observation still publishes.
     const later = buildArrivals(NOW + 60, SAMPLE_TRIPS, ['nqrw'], ['nqrw']);
-    expect(await publishArrivals(bucket, later)).toBe(true);
-    expect(JSON.parse(store.get('v1/arrivals.json')!.body)).toEqual(later);
+    expect(await publishArrivals(bucket, later, 'live_clock')).toBe('published');
+    expect(JSON.parse(store.get('v1/arrivals.json')!.body)).toEqual({ ...later, writer: 'live_clock', writer_epoch: 0 });
   });
 });
 

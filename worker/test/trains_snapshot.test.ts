@@ -22,6 +22,10 @@ function fakeBucket() {
   let seq = 0;
   return {
     bucket: {
+      async get(key: string) {
+        const rec = store.get(key);
+        return rec ? { etag: rec.etag, customMetadata: rec.customMetadata ?? {}, text: async () => rec.body } : null;
+      },
       async head(key: string) {
         const rec = store.get(key);
         return rec ? { etag: rec.etag, customMetadata: rec.customMetadata ?? {} } : null;
@@ -100,11 +104,11 @@ describe('publishTrains', () => {
   test('writes to v1/trains.json as JSON with the live objects\' 5 s browser cache', async () => {
     const { bucket, store } = fakeBucket();
     const trains = buildTrains(NOW, [], ['ace'], ['ace']);
-    await publishTrains(bucket, trains);
+    await publishTrains(bucket, trains, 'live_clock');
 
     const rec = store.get('v1/trains.json');
     expect(rec).toBeDefined();
-    expect(JSON.parse(rec!.body)).toEqual(trains);
+    expect(JSON.parse(rec!.body)).toEqual({ ...trains, writer: 'live_clock', writer_epoch: 0 });
     expect(rec!.httpMetadata?.contentType).toBe('application/json');
     expect(rec!.httpMetadata?.cacheControl).toBe('public, max-age=5');
   });
@@ -113,12 +117,12 @@ describe('publishTrains', () => {
     const { bucket, store } = fakeBucket();
     const newer = buildTrains(NOW + 15, [], ['ace'], ['ace']);
     const older = buildTrains(NOW, [], ['ace'], ['ace']);
-    expect(await publishTrains(bucket, newer)).toBe(true);
-    expect(await publishTrains(bucket, older)).toBe(false);
-    expect(await publishTrains(bucket, newer)).toBe(false); // same instant: kept, not rewritten
-    expect(JSON.parse(store.get('v1/trains.json')!.body)).toEqual(newer);
+    expect(await publishTrains(bucket, newer, 'live_clock')).toBe('published');
+    expect(await publishTrains(bucket, older, 'live_clock')).toBe('newer_stored');
+    expect(await publishTrains(bucket, newer, 'live_clock')).toBe('newer_stored'); // same instant: kept, not rewritten
+    expect(JSON.parse(store.get('v1/trains.json')!.body)).toEqual({ ...newer, writer: 'live_clock', writer_epoch: 0 });
     const later = buildTrains(NOW + 30, [], ['ace'], ['ace']);
-    expect(await publishTrains(bucket, later)).toBe(true);
-    expect(JSON.parse(store.get('v1/trains.json')!.body)).toEqual(later);
+    expect(await publishTrains(bucket, later, 'live_clock')).toBe('published');
+    expect(JSON.parse(store.get('v1/trains.json')!.body)).toEqual({ ...later, writer: 'live_clock', writer_epoch: 0 });
   });
 });

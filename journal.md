@@ -11942,3 +11942,36 @@ are real skips. The artifact share at 3 or more times the normal is 58% to
 19 of the 34 spans with 6 or more dropped trains are real bypasses, all with
 31 or more trains. The other 15 are stopping trains. Bypass needs trip-update
 removal or SKIPPED, not a train count.
+
+## 2026-12-07 live-publisher-15s
+
+origin: agent
+
+`v1/arrivals.json` and `v1/trains.json` now come from a Durable Object alarm
+every 15 s instead of the minute run (arrivals every minute, trains every
+five). One fetch of each GTFS-RT feed per tick, one decode for both objects,
+a lease in the object so ticks never overlap, and the existing
+newer-`observed_at` CAS on both writes (trains had none before). The minute
+run keeps the per-minute arrivals sample for ETA grading. Both objects now
+send `Cache-Control: public, max-age=5`. There is no edge cache, so
+`s-maxage` never had an effect.
+
+Measured tick wall time under local `wrangler dev` (local workerd and R2, live
+MTA feeds from a home connection): 37 ticks in a row, all 15 s apart, all
+published both objects; p50 151 ms, p95 347 ms, max 702 ms. This replaces the
+2 s guess. Production R2 calls are slower than local ones; that part is not
+measured.
+
+Cost per 30-day month, Workers Paid assumed, at overage rates (an upper
+bound; the included allowances cover all of the Durable Object lines):
+172,800 ticks. DO requests 216,000 (alarms plus one cron re-arm check a
+minute), about $0.03. DO duration 3,300 GB-s at p50 and 7,500 GB-s at p95,
+$0.04 to $0.09 (400,000 included). SQLite rows written about 518,000, $0.52
+(50 M included). R2 net of the writes the minute run no longer makes: Class A
++293,760, $1.32; Class B +302,400, $0.11. About $2.10 a month at most, about
+$1.45 if the DO allowances are unused, which is the likely case. MTA load per
+feed goes from 1 to 5 fetches a minute.
+
+Reads: the map's trains overlay now polls every 15 s while shown (it was 60 s).
+That adds 180 Worker requests and 180 R2 Class B reads per viewer-hour, about
+$0.00012 per viewer-hour at paid rates. No viz surface reads arrivals.json.

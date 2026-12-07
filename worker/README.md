@@ -25,8 +25,8 @@ by it, public grading-stream objects only in a collision fallback (below).
 | Key | Producer | Cadence |
 | --- | --- | --- |
 | `v1/snapshot.json` | [`snapshot.ts`](src/snapshot.ts) `publishSnapshot` | every 5-min tick |
-| `v1/trains.json` | [`snapshot.ts`](src/snapshot.ts) `publishTrains` | every 5-min tick |
-| `v1/arrivals.json` | [`snapshot.ts`](src/snapshot.ts) `publishArrivals` | every minute |
+| `v1/trains.json` | [`live.ts`](src/live.ts) → [`snapshot.ts`](src/snapshot.ts) `publishTrains` | every 15 s (live publisher alarm) |
+| `v1/arrivals.json` | [`live.ts`](src/live.ts) → [`snapshot.ts`](src/snapshot.ts) `publishArrivals` | every 15 s (live publisher alarm) |
 | `v1/predictions/<date>/<observed_at>.jsonl` | [`grading.ts`](src/grading.ts) `writePredictions` | every 5-min tick (skipped when no records) |
 | `v1/regime_transitions/<date>/<observed_at>.jsonl` | [`grading.ts`](src/grading.ts) `writeTransitions` | every 5-min tick (only on a regime change) |
 | `v1/movement_transitions/<date>/<ts>-<scope>.jsonl` | [`grading.ts`](src/grading.ts) `writeMovementTransitions` | every 5-min tick at route scope (`ts` = `observed_at`), every minute at segment scope (`ts` = the scheduled minute); only on a movement-regime change |
@@ -88,16 +88,22 @@ descriptive `station_flow`/`segment_flow` surfaces only.
 `deriveArrivals` ([`arrivals.ts`](src/arrivals.ts)) folds the decoded trip-update
 stop times into a per-stop `arrivals` surface, and `buildArrivals`/`publishArrivals`
 ([`snapshot.ts`](src/snapshot.ts), beside `buildTrains`/`publishTrains`) wrap and
-write it. It is published on its own `v1/arrivals.json` object every minute — a
-countdown up to 5 min stale is not a countdown, so it rides the 1-minute cron
-(built from the trip-updates the tick already decodes for the trace, no second
-fetch or decode) rather than the 5-minute snapshot. Self-describing like
-`trains.json`: its own `observed_at`,
-`provenance`, and `fresh_feeds`/`expected_feeds` per-feed liveness, each row an
-absolute `eta_epoch` a consumer recomputes against, with a short
-`Cache-Control: public, max-age=30, s-maxage=30`. `buildSnapshot` can still
-attach the same surface inline when passed, but the cron leaves it off
-`v1/snapshot.json` and publishes the dedicated object instead.
+write it. Both `v1/arrivals.json` and `v1/trains.json` are published every 15 s
+by the live publisher ([`live.ts`](src/live.ts)): one SQLite-backed Durable
+Object, `LiveClock`, whose alarm re-arms itself on a 15 s grid, fetches each
+GTFS-RT feed once per tick and builds both objects from one decode. A tick holds
+a lease in the object, so a slow tick is never overlapped and one that outlives
+its lease writes nothing more; each write is an etag CAS that never replaces a
+stored `observed_at` at or after its own. The minute cron re-arms a missing or
+stale alarm. The minute run publishes neither object; it still archives the
+per-minute arrivals sample (`archive/arrivals/`) from its own decode. Both
+objects are self-describing: their own `observed_at`, `provenance`, and
+`fresh_feeds`/`expected_feeds` per-feed liveness; each arrivals row is an
+absolute `eta_epoch` a consumer recomputes against. Both carry
+`Cache-Control: public, max-age=5`. The Worker serves every public read from R2
+with no edge cache, so `s-maxage` has no effect anywhere. `buildSnapshot` can
+still attach the arrivals surface inline when passed, but the cron leaves it off
+`v1/snapshot.json`.
 
 `stations` now carries `lat`/`lon` (nullable, from NYS Open Data 39hk-dx4f
 `gtfs_latitude`/`gtfs_longitude`).

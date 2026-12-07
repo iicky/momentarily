@@ -4,9 +4,9 @@
  * Snapshot field (see snapshot.ts's file header for the size/consumer
  * rationale). This file covers buildTrains/publishTrains in isolation, plus
  * the "snapshot no longer carries trains" contract; the fail-soft publish
- * gate (all-feeds-failed vs. partial) is covered end-to-end through the real
- * scheduled() handler in index.test.ts, since that's where the decision to
- * call publishTrains at all is made.
+ * gate (all-feeds-failed vs. partial) is covered through the live publisher's
+ * tick in live.test.ts, since that's where the decision to call publishTrains
+ * at all is made.
  */
 
 import { describe, expect, test } from 'vitest';
@@ -17,11 +17,29 @@ import type { TrainPosition } from '../src/vehicles';
 const NOW = 1_700_000_000;
 
 function fakeBucket() {
-  const store = new Map<string, { body: string; httpMetadata?: R2HTTPMetadata }>();
+  const store = new Map<string, { body: string; etag: string; httpMetadata?: R2HTTPMetadata; customMetadata?: Record<string, string> }>();
+  let seq = 0;
   return {
     bucket: {
-      async put(key: string, body: string, opts?: { httpMetadata?: R2HTTPMetadata }) {
-        store.set(key, { body, ...(opts?.httpMetadata ? { httpMetadata: opts.httpMetadata } : {}) });
+      async head(key: string) {
+        const rec = store.get(key);
+        return rec ? { etag: rec.etag, customMetadata: rec.customMetadata ?? {} } : null;
+      },
+      async put(
+        key: string,
+        body: string,
+        opts?: { httpMetadata?: R2HTTPMetadata; customMetadata?: Record<string, string>; onlyIf?: R2Conditional | Headers },
+      ) {
+        const existing = store.get(key);
+        const onlyIf = opts?.onlyIf;
+        if (onlyIf instanceof Headers && onlyIf.get('If-None-Match') === '*' && existing) return null;
+        if (onlyIf !== undefined && !(onlyIf instanceof Headers) && onlyIf.etagMatches !== existing?.etag) return null;
+        store.set(key, {
+          body,
+          etag: `etag-${++seq}`,
+          ...(opts?.httpMetadata ? { httpMetadata: opts.httpMetadata } : {}),
+          ...(opts?.customMetadata ? { customMetadata: opts.customMetadata } : {}),
+        });
         return {} as unknown;
       },
     } as unknown as R2Bucket,
@@ -73,7 +91,7 @@ describe('buildTrains', () => {
 });
 
 describe('publishTrains', () => {
-  test('writes to v1/trains.json with the same content-type/cache-control convention as snapshot.json', async () => {
+  test('writes to v1/trains.json as JSON with the live objects\' 5 s browser cache', async () => {
     const { bucket, store } = fakeBucket();
     const trains = buildTrains(NOW, [], ['ace'], ['ace']);
     await publishTrains(bucket, trains);
@@ -82,6 +100,19 @@ describe('publishTrains', () => {
     expect(rec).toBeDefined();
     expect(JSON.parse(rec!.body)).toEqual(trains);
     expect(rec!.httpMetadata?.contentType).toBe('application/json');
-    expect(rec!.httpMetadata?.cacheControl).toBe('public, max-age=60, s-maxage=300');
+    expect(rec!.httpMetadata?.cacheControl).toBe('public, max-age=5');
+  });
+
+  test('an older observation never replaces a newer one', async () => {
+    const { bucket, store } = fakeBucket();
+    const newer = buildTrains(NOW + 15, [], ['ace'], ['ace']);
+    const older = buildTrains(NOW, [], ['ace'], ['ace']);
+    expect(await publishTrains(bucket, newer)).toBe(true);
+    expect(await publishTrains(bucket, older)).toBe(false);
+    expect(await publishTrains(bucket, newer)).toBe(false); // same instant: kept, not rewritten
+    expect(JSON.parse(store.get('v1/trains.json')!.body)).toEqual(newer);
+    const later = buildTrains(NOW + 30, [], ['ace'], ['ace']);
+    expect(await publishTrains(bucket, later)).toBe(true);
+    expect(JSON.parse(store.get('v1/trains.json')!.body)).toEqual(later);
   });
 });

@@ -888,7 +888,7 @@ The Worker therefore has a second trigger: a Durable Object alarm watchdog,
   | `archive/trace/<day>/<scheduled_at>.json` | yes (scheduled-second key) | create-once (`If-None-Match: *`): the first run's trace is kept |
   | `archive/alerts/<day>/<updated_at>-<id>.json` | yes (alert-version key) | create-once: the version's first observation is kept |
   | `state/alpha.json` | yes | etag CAS, and the tick that wrote it (R2 custom metadata `tick`); a run whose tick is not newer skips the write |
-  | `v1/snapshot.json`, `v1/trains.json`, `archive/ene/`, `state/vehicle_stops.json`, `state/movement_metric.json`, `state/service_metric.json`, `state/movement_state.json`, `state/stations.json`, `v1/entrances.json` | yes | written only by the run that won the alpha CAS for the tick, so one run per tick |
+  | `v1/snapshot.json`, `archive/ene/`, `state/vehicle_stops.json`, `state/movement_metric.json`, `state/service_metric.json`, `state/movement_state.json`, `state/stations.json`, `v1/entrances.json` | yes | written only by the run that won the alpha CAS for the tick, so one run per tick |
   | `archive/movement_census/`, `archive/trip_updates/`, `archive/vehicles/` | no: per-run key (below) | create-once, and written only by the run that won the alpha CAS for the tick |
   | `v1/predictions/`, `v1/regime_transitions/`, `v1/movement_transitions/…-route` | only by two alpha winners of different boundaries that start in one second | documented public name `<observed_at>`, create-once, written only by the run that won the alpha CAS for the tick; a run that finds the name taken uses the run-suffixed fallback (below) |
   | `state/last_seen.json`, `state/headway.json` | yes | etag CAS (as before) |
@@ -896,7 +896,7 @@ The Worker therefore has a second trigger: a Durable Object alarm watchdog,
   | `state/station_flow.json`, `v1/movement_transitions/…-segment` | yes / no: the minute's `segment_flow` winner is its only writer | written only by the run whose `segment_flow` CAS succeeded; the transitions create-once at their documented name (minute `-segment`) |
   | `state/segment_vehicle_stops.json` | yes | written only by the run whose `segment_flow` CAS succeeded, after it, as an etag CAS on the copy that run read: a run whose fold lost never writes the carry, and a newer carry is never replaced |
   | `state/station_wait.json` | yes | etag CAS; a run whose `observed_at` is not newer than the stored doc's does not fold |
-  | `v1/arrivals.json` | yes | etag CAS on a `head`, and the `observed_at` that wrote it (R2 custom metadata `observed_at`); a run whose observation is not newer skips the write |
+  | `v1/arrivals.json`, `v1/trains.json` | no minute run writes them: the live publisher (worker/src/live.ts) does, every 15 s, one tick at a time under a lease in its own object | etag CAS on a `head`, and the `observed_at` that wrote it (R2 custom metadata `observed_at`); a tick whose observation is not newer skips the write |
   | tick records, GTFS-RT bundles | no: keyed by the run's start | none needed |
   | `archive/health/`, `archive/alerts_liveness/`, `archive/arrivals/` | no: per-run key (below) | create-once |
   | `raw/blob/`, `archive/gtfs/` | content-addressed | none needed: both runs write the same bytes |
@@ -949,9 +949,9 @@ The Worker therefore has a second trigger: a Durable Object alarm watchdog,
   observations of the minute), the trace and alerts versions are the first
   run's, segment transitions and the stop carry are the run's whose fold won,
   the filter advances once and one snapshot is published per tick. The run that
-  fetched later keeps `station_wait.json` and `arrivals.json`, whichever
-  writes last: a run that fetched earlier but writes later (a cron that
-  stalled past a takeover) does not replace them. Its `headway.json`
+  fetched later keeps `station_wait.json`, whichever writes last: a run that
+  fetched earlier but writes later (a cron that stalled past a takeover) does
+  not replace it. Its `headway.json`
   passings are merged. A late run of an older tick never advances the filter
   after a newer one. A cron that died after it committed alpha and was marked
   missed publishes no snapshot for that tick: the next 5-minute tick

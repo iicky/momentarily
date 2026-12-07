@@ -13,8 +13,9 @@
  * no grade. Its feed lineage is published like every other surface's, on
  * `freshness.vehicle_positions`.
  *
- * Output is publicly readable at https://feed.momentarily.nyc/v1/snapshot.json
- * via the R2 custom domain. Cache headers per ADR (max-age=60, s-maxage=300).
+ * Output is publicly readable at https://feed.momentarily.nyc/v1/snapshot.json,
+ * served by the Worker from R2 (no edge cache in front of it, so only the
+ * browser-facing `max-age` of the stored Cache-Control applies).
  *
  * `trains` (buildTrains/publishTrains below) is published separately, at
  * v1/trains.json, rather than embedded as a Snapshot field: at ~700
@@ -22,10 +23,10 @@
  * the worker's vehicles.test.ts) to every fetch, and the canonical snapshot
  * consumer (homeassistant-mta-subway, polling many installs every few
  * minutes) never reads it — charging every install that bandwidth forever
- * for a feature only the /map overlay uses is the wrong trade. It carries
- * the same cache policy and its own observed_at + provenance, so a consumer
- * holding only that object can still say which build produced it and how
- * stale it is.
+ * for a feature only the /map overlay uses is the wrong trade. It is
+ * republished every 15 s by the live publisher (live.ts), with arrivals.json,
+ * and carries its own observed_at + provenance, so a consumer holding only
+ * that object can still say which build produced it and how stale it is.
  */
 
 import type { RouteRoll } from './alpha';
@@ -91,17 +92,15 @@ const SNAPSHOT_KEY = "v1/snapshot.json";
 const TRAINS_KEY = "v1/trains.json";
 const ARRIVALS_KEY = "v1/arrivals.json";
 
-// Shared by publishSnapshot and publishTrains so the two 5-minute public
-// artifacts can never drift on cache policy — see the ADR reference in the file
-// header comment for where these numbers come from.
+// The 5-minute snapshot's cache policy. s-maxage is kept for a future edge
+// cache; today the Worker serves every read from R2, so only max-age applies.
 const PUBLIC_CACHE_CONTROL = "public, max-age=60, s-maxage=300";
 
-// arrivals.json rides the 1-minute cron, not the 5-minute pipeline, so it takes
-// a deliberately shorter cache than the two artifacts above: a countdown up to
-// five minutes stale is not a countdown, and an edge should hold this ~30s, no
-// longer. Its own constant so a change to one policy can never silently move the
-// other.
-const ARRIVALS_CACHE_CONTROL = "public, max-age=30, s-maxage=30";
+// arrivals.json and trains.json are republished every 15 s by the live
+// publisher (live.ts), so a browser may hold either for 5 s at most: a cached
+// copy can never add more than a third of a publish interval to its age. One
+// constant for both, so the two live objects cannot drift on cache policy.
+export const LIVE_CACHE_CONTROL = "public, max-age=5";
 
 export const SCHEMA_VERSION = "1";
 
@@ -2172,34 +2171,32 @@ export function buildTrains(
 }
 
 /**
- * Publish trains.json alongside (never gating, never gated on) snapshot.json.
+ * Publish trains.json alongside (never gating, never gated on) snapshot.json,
+ * from the live publisher's 15 s tick (live.ts).
  *
- * index.ts is responsible for the fail-soft contract, and it has two distinct
- * failure shapes to honor, not one:
- *   - NO feed decoded this tick (freshFeeds empty): index.ts must not call
+ * The caller is responsible for the fail-soft contract, and it has two
+ * distinct failure shapes to honor, not one:
+ *   - NO feed decoded this tick (freshFeeds empty): the caller must not call
  *     this at all. An all-feeds-failed publish would otherwise write
  *     {positions: []} — indistinguishable from "zero trains in NYC", a
  *     fabrication this surface exists specifically to avoid. The object is
  *     left un-rewritten; a consumer sees the last-good read, with its own
  *     observed_at to judge staleness, never a fabricated empty one.
  *   - SOME feeds decoded (freshFeeds a strict subset of expectedFeeds):
- *     index.ts calls this normally. The object IS published, flagged
+ *     the caller calls this normally. The object IS published, flagged
  *     partial via fresh_feeds/expected_feeds, rather than withheld — a
  *     partial map is still useful, as long as it says so.
  *
  * Unlike publishSnapshot there's no fatal-violation gate here: TrainPosition
- * has no derived floating-point fields that could go non-finite.
+ * has no derived floating-point fields that could go non-finite. An older
+ * observation never replaces a newer one (publishLive). Returns false when
+ * skipped.
  */
 export async function publishTrains(
   bucket: R2Bucket,
   trains: PublishedTrains,
-): Promise<void> {
-  await bucket.put(TRAINS_KEY, JSON.stringify(trains), {
-    httpMetadata: {
-      contentType: "application/json",
-      cacheControl: PUBLIC_CACHE_CONTROL,
-    },
-  });
+): Promise<boolean> {
+  return publishLive(bucket, TRAINS_KEY, JSON.stringify(trains), trains.observed_at);
 }
 
 // The v1/arrivals.json artifact's shape — the published per-stop countdown
@@ -2213,12 +2210,12 @@ export async function publishTrains(
 // convention as trains.json and the vehicle/trip-update archives — because
 // `arrivals` alone cannot distinguish "no trains due right now" from "some
 // NYCT line-group feeds failed to fetch or decode, so those stops are silently
-// missing". fresh_feeds names the groups that decoded this tick (index.ts adds
+// missing". fresh_feeds names the groups that decoded this tick (live.ts adds
 // a group only after its trip-update decode actually succeeds); expected_feeds
 // is the full constant set, same order — fresh_feeds.length < expected_feeds
 // .length marks `arrivals` a PARTIAL read, and only equal lengths make an empty
 // `arrivals` a genuine "no upcoming trains". On a tick where NO feed decodes,
-// index.ts skips the publish entirely rather than write that fabrication,
+// live.ts skips the publish entirely rather than write that fabrication,
 // exactly as it does for trains.json.
 export interface PublishedArrivals {
   observed_at: number;
@@ -2244,19 +2241,19 @@ export function buildArrivals(
 }
 
 /**
- * R2 custom metadata on arrivals.json: the `observed_at` of the run that
- * published it, readable with a `head`. Metadata, so the object's bytes are
- * the published document alone.
+ * R2 custom metadata on the live objects (arrivals.json, trains.json): the
+ * `observed_at` of the run that published it, readable with a `head`.
+ * Metadata, so the object's bytes are the published document alone.
  */
-const ARRIVALS_OBSERVED_AT_METADATA = 'observed_at';
+const LIVE_OBSERVED_AT_METADATA = 'observed_at';
 /** Publish attempts when a concurrent run's write lands between head and put. */
-const ARRIVALS_PUBLISH_ATTEMPTS = 2;
+const LIVE_PUBLISH_ATTEMPTS = 2;
 
 /**
  * Publish arrivals.json alongside (never gating, never gated on) snapshot.json,
- * on the 1-minute cron. index.ts owns the fail-soft contract and its two
- * failure shapes, identical to publishTrains:
- *   - NO trip-update feed decoded this tick (freshFeeds empty): index.ts must
+ * from the live publisher's 15 s tick (live.ts). The caller owns the fail-soft
+ * contract and its two failure shapes, identical to publishTrains:
+ *   - NO trip-update feed decoded this tick (freshFeeds empty): the caller must
  *     NOT call this. An empty `arrivals` published as fresh is indistinguishable
  *     from "no trains due anywhere", the exact fabrication this surface avoids.
  *     The object is left un-rewritten; a consumer keeps reading the last-good
@@ -2265,28 +2262,40 @@ const ARRIVALS_PUBLISH_ATTEMPTS = 2;
  *     via fresh_feeds/expected_feeds — a partial countdown is still useful, as
  *     long as it says which groups are missing.
  *
- * An older observation never replaces a newer one: the write is an etag CAS,
- * skipped when the stored copy's `observed_at` is at or after this one's (a
- * run that fetched earlier but finished later, such as a cron that stalled
- * past a takeover). Returns false when skipped. A stored copy without the
- * stamp (published before it existed) counts as older.
+ * An older observation never replaces a newer one (publishLive). Returns false
+ * when skipped.
  */
 export async function publishArrivals(
   bucket: R2Bucket,
   arrivals: PublishedArrivals,
 ): Promise<boolean> {
-  const body = JSON.stringify(arrivals);
-  for (let attempt = 0; attempt < ARRIVALS_PUBLISH_ATTEMPTS; attempt++) {
-    const stored = await bucket.head(ARRIVALS_KEY);
-    const storedAt = Number(stored?.customMetadata?.[ARRIVALS_OBSERVED_AT_METADATA]);
-    if (Number.isSafeInteger(storedAt) && storedAt >= arrivals.observed_at) return false;
+  return publishLive(bucket, ARRIVALS_KEY, JSON.stringify(arrivals), arrivals.observed_at);
+}
+
+/**
+ * Write a live object unless the stored copy is at least as new. The write is
+ * an etag CAS, skipped when the stored copy's `observed_at` is at or after
+ * this one's (a run that fetched earlier but finished later, such as a tick
+ * that stalled past its lease). Returns false when skipped. A stored copy
+ * without the stamp (published before it existed) counts as older.
+ */
+async function publishLive(
+  bucket: R2Bucket,
+  key: string,
+  body: string,
+  observedAt: number,
+): Promise<boolean> {
+  for (let attempt = 0; attempt < LIVE_PUBLISH_ATTEMPTS; attempt++) {
+    const stored = await bucket.head(key);
+    const storedAt = Number(stored?.customMetadata?.[LIVE_OBSERVED_AT_METADATA]);
+    if (Number.isSafeInteger(storedAt) && storedAt >= observedAt) return false;
     const written = await conditionalPut(
       bucket,
-      ARRIVALS_KEY,
+      key,
       body,
       stored?.etag ?? null,
-      { contentType: "application/json", cacheControl: ARRIVALS_CACHE_CONTROL },
-      { [ARRIVALS_OBSERVED_AT_METADATA]: String(arrivals.observed_at) },
+      { contentType: "application/json", cacheControl: LIVE_CACHE_CONTROL },
+      { [LIVE_OBSERVED_AT_METADATA]: String(observedAt) },
     );
     if (written) return true;
   }

@@ -40,6 +40,7 @@ vi.mock('../src/fetch', async (importOriginal) => {
 
 import { TRIP_UPDATE_FEEDS, TRIP_UPDATE_FEED_NAMES } from '../src/fetch';
 import { runLiveTick } from '../src/live';
+import { DISCLAIMER } from '../../shared/notice';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 /** The capture's `numbered` header timestamp: the instant the golden run's clock read. */
@@ -47,6 +48,18 @@ const OBSERVED_AT = 1_792_519_106;
 const HELD = async (): Promise<boolean> => true;
 
 const gunzipFile = (...parts: string[]): Buffer => gunzipSync(readFileSync(join(HERE, 'fixtures', ...parts)));
+
+/**
+ * A golden object as published today: the minute run's bytes plus the
+ * `disclaimer` envelope field added after the cutover, right after
+ * `provenance`. Everything else must still match byte for byte.
+ */
+function goldenWithNotice(file: string): string {
+  const { observed_at: observedAt, provenance, ...body } = JSON.parse(
+    gunzipFile('live_golden', file).toString(),
+  ) as Record<string, unknown>;
+  return JSON.stringify({ observed_at: observedAt, provenance, disclaimer: DISCLAIMER, ...body });
+}
 
 interface StoredObject {
   body: string;
@@ -106,8 +119,8 @@ describe('runLiveTick', () => {
     const result = await runLiveTick(env, OBSERVED_AT, HELD);
 
     expect(result).toEqual({ observedAt: OBSERVED_AT, arrivals: 'published', trains: 'published' });
-    expect(store.get('v1/arrivals.json')!.body).toBe(gunzipFile('live_golden', 'arrivals.json.gz').toString());
-    expect(store.get('v1/trains.json')!.body).toBe(gunzipFile('live_golden', 'trains.json.gz').toString());
+    expect(store.get('v1/arrivals.json')!.body).toBe(goldenWithNotice('arrivals.json.gz'));
+    expect(store.get('v1/trains.json')!.body).toBe(goldenWithNotice('trains.json.gz'));
   });
 
   test('fetches each feed once and stamps both objects for the 15 s cadence', async () => {

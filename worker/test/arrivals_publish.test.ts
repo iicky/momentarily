@@ -12,6 +12,7 @@
 import Ajv2020 from 'ajv/dist/2020';
 import { describe, expect, test } from 'vitest';
 
+import { DISCLAIMER } from '../../shared/notice';
 import schema from '../../schema/snapshot.schema.json';
 import { buildArrivals, publishArrivals } from '../src/snapshot';
 import type { TripLite } from '../src/gtfsrt';
@@ -76,6 +77,11 @@ describe('buildArrivals', () => {
     expect(arr.arrivals).toEqual({
       Q05S: [{ route: 'Q', eta_epoch: NOW + 120, seconds_away: 120, trip_id: 'q1' }],
     });
+  });
+
+  test('carries the MTA-terms data notice', () => {
+    const arr = buildArrivals(NOW, SAMPLE_TRIPS, ['nqrw'], ['ace', 'nqrw']);
+    expect(arr.disclaimer).toBe(DISCLAIMER);
   });
 
   test('a complete feed set (fresh_feeds === expected_feeds) with no upcoming trains is a genuine "none due" reading', () => {

@@ -2043,6 +2043,12 @@
     "compat": {
       "$ref": "#/$defs/Compat"
     },
+    "disclaimer": {
+      "default": "Momentarily obtains this data from MTA servers and redistributes it from its own servers. It may not be real time: it can lag the MTA's live data by more than a minute. It is not guaranteed to be accurate, complete or timely. Momentarily is not affiliated with or endorsed by the MTA.",
+      "description": "The MTA data notice: the data comes from MTA servers and is redistributed from Momentarily's; it may not be real time and is not guaranteed to be accurate, complete or timely. Show it to anyone you show this data to.",
+      "title": "Disclaimer",
+      "type": "string"
+    },
     "equipment": {
       "default": [],
       "items": {

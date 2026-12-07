@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import Nav from "../Nav";
-import { bulletTextColor } from "../ui";
+import { DataNotice, bulletTextColor } from "../ui";
 import { fetchSnapshot, fetchTrains, fmtAgo } from "@/lib/feed";
 import type { TrainsFeed } from "@/lib/feed";
 import { edgePath, fetchDiagram } from "@/lib/diagram";
@@ -311,6 +311,7 @@ export default function MapPage() {
         )}{" "}
         · <Link href="/map/trip">per-line trip view</Link>
       </div>
+      <DataNotice />
 
       {err && <div className="error">Failed to load: {err}</div>}
 

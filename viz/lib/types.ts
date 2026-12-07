@@ -327,6 +327,8 @@ export interface ParamsProvenance {
 export interface Trains {
   observed_at: number;
   provenance: Provenance;
+  // The MTA-terms data notice, as on the snapshot.
+  disclaimer: string;
   // NYCT splits realtime vehicles across line-group feeds. `expected_feeds` is
   // the constant list the Worker polls every tick (currently 8: ace, bdfm, g,
   // jz, nqrw, l, numbered, si); `fresh_feeds` is the subset that decoded.
@@ -392,6 +394,9 @@ export interface Snapshot {
   // off the public feed without reading R2.
   provenance: Provenance;
   attribution: string;
+  // The MTA-terms data notice (shared/notice.ts). The site renders its own copy
+  // of the same text (DataNotice), so this is read by feed consumers, not here.
+  disclaimer: string;
   freshness: Freshness;
   alerts: Alert[];
   route_status: Record<string, RouteStatus>;

@@ -1884,6 +1884,30 @@ def test_write_route_shapes_publishes_live_and_versioned_keys(
     PublishedRouteShapes.model_validate(doc)
 
 
+def test_write_route_shapes_carries_the_data_notice(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The published route shapes carry the MTA-terms data notice, the same
+    text every other v1 object carries."""
+    from momentarily.schema import DISCLAIMER
+    from training.publish_params import ROUTE_SHAPES_KEY, write_route_shapes
+
+    monkeypatch.setattr(
+        "training.publish_params.code_provenance",
+        lambda: {"code_sha": "abc", "dirty": False, "producer": "test"},
+    )
+    fake = _FakeS3()
+    write_route_shapes(
+        cast("S3Client", fake),
+        "test-bucket",
+        {("A", "north"): [(40.7, -74.0), (40.73, -73.985)]},
+        tolerance=0.0001,
+        feed_version="TEST-20260807",
+    )
+    doc = json.loads(fake.objects[ROUTE_SHAPES_KEY])
+    assert doc["disclaimer"] == DISCLAIMER
+
+
 def test_write_route_shapes_immutable_versioned_key_not_overwritten(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

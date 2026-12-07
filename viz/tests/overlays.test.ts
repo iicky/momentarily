@@ -121,6 +121,7 @@ function trainsOf(over: Partial<Trains> = {}): Trains {
   return {
     observed_at: 900,
     provenance: { code_sha: "abc1234def5678", dirty: false, producer: "worker" },
+    disclaimer: "",
     fresh_feeds: [...FEEDS],
     expected_feeds: [...FEEDS],
     positions: [],

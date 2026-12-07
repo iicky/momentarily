@@ -13,6 +13,7 @@
 import Ajv2020 from 'ajv/dist/2020';
 import { describe, expect, test } from 'vitest';
 
+import { DISCLAIMER } from '../../shared/notice';
 import entrancesSchema from '../../schema/entrances.schema.json';
 import type { StationOut } from '../src/stations_static';
 import {
@@ -212,6 +213,11 @@ describe('buildEntrances', () => {
     expect(published.coverage.direct_match).toBe(16);
     expect(published.coverage.complex_fallback).toBe(4);
     expect(published.coverage.unresolved).toBe(0);
+  });
+
+  test('carries the MTA-terms data notice', () => {
+    const published = buildEntrances(NOW, parseEntrancesFeed(FIXTURE_ROWS), stationsCatalog());
+    expect(published.disclaimer).toBe(DISCLAIMER);
   });
 
   test('validates against the JSON schema', () => {

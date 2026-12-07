@@ -712,6 +712,7 @@
         },
         "severity_max": {
           "default": 0,
+          "description": "Highest raw MTA alert sort_order among lines reading disrupted or suspended. MTA sort order is a display order, not a severity scale (Reroute 32 sorts above Severe Delays 30); rank lines by SystemStatus.most_degraded_line instead.",
           "title": "Severity Max",
           "type": "integer"
         }
@@ -1894,6 +1895,7 @@
             }
           ],
           "default": null,
+          "description": "The line reading disrupted or suspended with the worst condition tier: suspended, then Severe Delays, then a plain delay alert; ties within a tier go to the higher MTA alert sort_order.",
           "title": "Most Degraded Line"
         },
         "most_recovered_line": {

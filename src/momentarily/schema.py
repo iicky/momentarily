@@ -372,7 +372,15 @@ class ModeRollup(BaseModel):
 
     routes_with_alerts: list[str] = []
     alert_count: int = 0
-    severity_max: int = 0
+    severity_max: int = Field(
+        default=0,
+        description=(
+            "Highest raw MTA alert sort_order among lines reading disrupted or "
+            "suspended. MTA sort order is a display order, not a severity scale "
+            "(Reroute 32 sorts above Severe Delays 30); rank lines by "
+            "SystemStatus.most_degraded_line instead."
+        ),
+    )
 
 
 class Accessibility(BaseModel):
@@ -394,7 +402,14 @@ class SystemStatus(BaseModel):
     # Set in Phase 3+ by the HMM rollup; None during Phase 1 shadow
     condition: str | None = None  # "normal" | "degraded" | "severe"
     lines_disrupted_count: int = 0
-    most_degraded_line: str | None = None
+    most_degraded_line: str | None = Field(
+        default=None,
+        description=(
+            "The line reading disrupted or suspended with the worst condition "
+            "tier: suspended, then Severe Delays, then a plain delay alert; ties "
+            "within a tier go to the higher MTA alert sort_order."
+        ),
+    )
     most_recovered_line: str | None = None
 
 

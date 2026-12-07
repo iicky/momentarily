@@ -70,7 +70,7 @@ export default function CommutesPage() {
 
   return (
     <div className="wrap">
-      <PageHeader subtitle="Journeys you saved, each watched on just its own segments — the direction you actually ride." />
+      <PageHeader notice subtitle="Journeys you saved, each watched on just its own segments — the direction you actually ride." />
 
       {!snap ? (
         <div className="sub">loading…</div>
@@ -78,7 +78,7 @@ export default function CommutesPage() {
         <div className="note">
           No saved commutes yet. Build a journey on the{" "}
           <Link href="/trip">Trip</Link> view and save it — it will show up here
-          with live status for exactly its segments.
+          with the status of exactly its segments.
         </div>
       ) : (
         <div className="commute-list">

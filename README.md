@@ -6,7 +6,7 @@ A normalized snapshot of NYC MTA service status, alerts, and elevator/escalator 
 
 The [homeassistant-mta-subway](https://github.com/iicky/homeassistant-mta-subway) integration is the canonical consumer; the snapshot URL is public so anyone (other HA users, custom dashboards, transit hackers) can use it.
 
-**Not affiliated with the MTA.** Built from the official MTA developer gateway at `api-endpoint.mta.info` per the MTA developer agreement.
+**Not affiliated with or endorsed by the MTA.** Built from the official MTA developer gateway at `api-endpoint.mta.info` per the MTA developer agreement. The data may not be real time and is not guaranteed to be accurate, complete or timely — see [Data notice](#data-notice).
 
 ## Snapshot URL
 
@@ -16,9 +16,23 @@ https://feed.momentarily.nyc/v1/snapshot.json
 
 Path-versioned. Breaking schema changes will publish to `/v2/`, `/v3/`, etc.
 
+## Data notice
+
+Every published object (`snapshot.json`, `trains.json`, `arrivals.json`,
+`entrances.json` and `route_shapes.json`) carries a top-level **`disclaimer`**
+string, as the [MTA data feed terms](https://www.mta.info/developers/terms-and-conditions)
+require. The text is the same in every object:
+
+> Momentarily obtains this data from MTA servers and redistributes it from its own servers. It may not be real time: it can lag the MTA's live data by more than a minute. It is not guaranteed to be accurate, complete or timely. Momentarily is not affiliated with or endorsed by the MTA.
+
+The lag is real on every feed: the snapshot is built every five minutes, and
+the 15-second trains and arrivals can fall behind when a run is late or an MTA
+feed stalls. The field is additive within `v1`: `attribution` is unchanged.
+If you show this data to people, show them this notice too.
+
 ## Trains URL
 
-Aggregated live train positions, for map overlays — published separately
+Aggregated train positions, for map overlays — published separately
 from the snapshot so lightweight consumers never pay for it:
 
 ```
@@ -34,6 +48,12 @@ and a consumer needs to tell "zero trains on that line" from "that line's
 feed didn't decode this tick" apart. When every feed fails, the object is
 left un-rewritten rather than published as a false empty read.
 
+Republished every 15 s, from the same fetch as the arrivals below, with
+`Cache-Control: public, max-age=5`. Both objects end with `writer` and
+`writer_epoch`: which publisher wrote them (`live_clock`, the 15 s publisher,
+or `minute_run`, the fallback that publishes arrivals every minute and trains
+every five) and its handover count.
+
 ## Arrivals URL
 
 Per-stop upcoming-train countdowns, keyed by GTFS stop id incl. direction
@@ -44,9 +64,11 @@ clock, because a countdown up to five minutes stale is not a countdown:
 https://feed.momentarily.nyc/v1/arrivals.json
 ```
 
-Written every minute (the snapshot is every five), with a short
-`Cache-Control: public, max-age=30, s-maxage=30` so an edge holds it ~30s at
-most. Each row carries an absolute `eta_epoch`, and a consumer recomputes
+Written every 15 s (the snapshot is every five minutes), with
+`Cache-Control: public, max-age=5`, so a browser holds it 5 s at most. There is
+no edge cache in front of the feed: the Worker serves every read from R2, so
+`max-age` is the only cache that applies. Each row carries an absolute
+`eta_epoch`, and a consumer recomputes
 `seconds_away` against its own clock rather than trusting the publish-time
 value. `fresh_feeds`/`expected_feeds` say whether the read is complete — a NYCT
 line-group feed can fail or fail to decode independently of the others, so
@@ -97,10 +119,10 @@ simplification parameters. Versioned copies live at
 - **`platform_crowding`** — estimated riders waiting on each directional platform: the platform's share of its complex's usual entry rate for the hour, times how long since a train cleared it. An estimate on a stated assumption (see the surface's `method`), not a head count.
 - **`arrivals`** — per-stop upcoming trains keyed by GTFS stop id incl. direction suffix (e.g. `Q05S`), each entry giving `route`, `eta_epoch`, `seconds_away` and `trip_id`, soonest first. Derived from the trip-update feeds with `freshness.trip_updates` dating the last decode. Optional/additive and not yet emitted by the cron — absent from today's published snapshot.
 - **`equipment`** — elevator/escalator outage state
-- **`system`** — top-of-dashboard rollup; one human-readable `overall_label`
+- **`system`** — top-of-dashboard rollup; one human-readable `overall_label`. `most_degraded_line` ranks lines reading disrupted/suspended by condition tier — suspended, then Severe Delays, then a plain delay alert — and only then by MTA alert `sort_order`. `by_mode.subway.severity_max` is the raw highest MTA `sort_order` among those lines; MTA sort order is a display order, not a severity scale (a Reroute, 32, sorts above Severe Delays, 30), so read the tier ranking from `most_degraded_line`, not from this number.
 - **`compat`** — legacy surfaces derived from the canonical types above. `compat.subwaynow_routes` matches homeassistant-mta-subway's pre-Momentarily `Route` shape, so existing HA installs swap `API_URL` and read it with zero code changes.
 
-Every snapshot also carries its envelope: **`generated_at`** (epoch seconds the snapshot was built), **`schema_version`** (the contract's path version, `1`), **`attribution`** (the MTA credit string), **`supported_modes`** (the transit modes this instance publishes), **`freshness`** (when each upstream source was last successfully fetched), and **`provenance`** (the git `code_sha`, `dirty` flag, and producer that built it — see the provenance discussion below).
+Every snapshot also carries its envelope: **`generated_at`** (epoch seconds the snapshot was built), **`schema_version`** (the contract's path version, `1`), **`attribution`** (the MTA credit string), **`disclaimer`** (the MTA data notice, see [Data notice](#data-notice)), **`supported_modes`** (the transit modes this instance publishes), **`freshness`** (when each upstream source was last successfully fetched), and **`provenance`** (the git `code_sha`, `dirty` flag, and producer that built it — see the provenance discussion below).
 
 Full schema in [`src/momentarily/schema.py`](src/momentarily/schema.py).
 
@@ -218,6 +240,6 @@ When a new `alert_type` is seen in production, add a mapping and ship a release.
 
 **Code:** Apache License 2.0 — see [LICENSE](LICENSE). You can fork, modify, and redistribute the publisher (commercial use included). You must preserve the [NOTICE](NOTICE) file in your distribution so credit follows the code, and you must indicate any significant modifications. Matches the license used by [home-assistant/core](https://github.com/home-assistant/core) and [iicky/homeassistant-mta-subway](https://github.com/iicky/homeassistant-mta-subway).
 
-**Data:** The snapshot content is derived from MTA-operated APIs. MTA owns the data and governs its use through the [MTA developer agreement](https://api.mta.info/#/DataFeedAgreement). MTA's terms are independent of this Apache 2.0 license — if you run any Momentarily instance, you're bound by MTA's terms (you need your own API key, your own attribution to MTA in your snapshot, etc.). See [NOTICE](NOTICE) for the full breakdown.
+**Data:** The snapshot content is derived from MTA-operated APIs. MTA owns the data and governs its use through the [MTA developer agreement](https://api.mta.info/#/DataFeedAgreement). MTA's terms are independent of this Apache 2.0 license — if you run any Momentarily instance, you're bound by MTA's terms (you need your own API key, your own attribution to MTA in your snapshot, the lag and no-accuracy notice in every object you serve, etc.). See [NOTICE](NOTICE) for the full breakdown.
 
 Momentarily is not affiliated with, endorsed by, or licensed by the MTA.

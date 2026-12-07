@@ -98,7 +98,7 @@ export default function StationPage() {
 
   return (
     <div className="wrap">
-      <PageHeader subtitle={<Link href="/lines">Lines</Link>} />
+      <PageHeader notice subtitle={<Link href="/lines">Lines</Link>} />
       {!snap && <div className="sub">loading…</div>}
       {snap && !meta && !coord && <div className="note">No station with id {id}.</div>}
       {snap && (meta || coord) && (
@@ -113,7 +113,7 @@ export default function StationPage() {
             )}
           </div>
 
-          <div className="section-title">Live status</div>
+          <div className="section-title">Status</div>
           {movement.length > 0 ? (
             <ul className="movelist">
               {movement.map((m) => {

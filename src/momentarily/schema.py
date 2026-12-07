@@ -9,6 +9,35 @@ from pydantic.json_schema import SkipJsonSchema
 
 SCHEMA_VERSION = "1"
 
+# The data notice every published v1 object carries in its `disclaimer` field,
+# as the MTA data feed terms require: say the data was obtained from MTA servers
+# and is redistributed from ours, say it may not be real time (every feed can lag
+# the MTA's live data by more than a minute), and never state or imply it is
+# accurate, complete or timely. The Worker's copy is DISCLAIMER in
+# shared/notice.ts; worker/test/notice.test.ts pins the two against the committed
+# schemas, which carry this text as the field's default.
+DISCLAIMER = (
+    "Momentarily obtains this data from MTA servers and redistributes it from "
+    "its own servers. It may not be real time: it can lag the MTA's live data "
+    "by more than a minute. It is not guaranteed to be accurate, complete or "
+    "timely. Momentarily is not affiliated with or endorsed by the MTA."
+)
+
+
+def _disclaimer_field() -> str:
+    """The `disclaimer` field every published root declares: DISCLAIMER by
+    default, with its meaning in the generated schema."""
+    return Field(
+        default=DISCLAIMER,
+        description=(
+            "The MTA data notice: the data comes from MTA servers and is "
+            "redistributed from Momentarily's; it may not be real time and is "
+            "not guaranteed to be accurate, complete or timely. Show it to "
+            "anyone you show this data to."
+        ),
+    )
+
+
 # Open strings — adding new sources/modes/conditions doesn't break consumers.
 # Documented value sets:
 #   AlertSource:  "subway" | "lirr" | "mnr" | "bus" | "path" | "ferry" | ...
@@ -372,7 +401,15 @@ class ModeRollup(BaseModel):
 
     routes_with_alerts: list[str] = []
     alert_count: int = 0
-    severity_max: int = 0
+    severity_max: int = Field(
+        default=0,
+        description=(
+            "Highest raw MTA alert sort_order among lines reading disrupted or "
+            "suspended. MTA sort order is a display order, not a severity scale "
+            "(Reroute 32 sorts above Severe Delays 30); rank lines by "
+            "SystemStatus.most_degraded_line instead."
+        ),
+    )
 
 
 class Accessibility(BaseModel):
@@ -394,7 +431,14 @@ class SystemStatus(BaseModel):
     # Set in Phase 3+ by the HMM rollup; None during Phase 1 shadow
     condition: str | None = None  # "normal" | "degraded" | "severe"
     lines_disrupted_count: int = 0
-    most_degraded_line: str | None = None
+    most_degraded_line: str | None = Field(
+        default=None,
+        description=(
+            "The line reading disrupted or suspended with the worst condition "
+            "tier: suspended, then Severe Delays, then a plain delay alert; ties "
+            "within a tier go to the higher MTA alert sort_order."
+        ),
+    )
     most_recovered_line: str | None = None
 
 
@@ -589,6 +633,7 @@ class PublishedEntrances(BaseModel):
 
     fetched_at: int
     provenance: Provenance = Field(default_factory=Provenance)
+    disclaimer: str = _disclaimer_field()
     coverage: EntrancesCoverage
     entrances: dict[str, list[Entrance]] = Field(default_factory=dict)
     complex_entrances: dict[str, list[Entrance]] = Field(default_factory=dict)
@@ -786,6 +831,7 @@ class Trains(BaseModel):
 
     observed_at: int
     provenance: Provenance = Field(default_factory=Provenance)
+    disclaimer: str = _disclaimer_field()
     fresh_feeds: list[str] = []
     expected_feeds: list[str] = []
     positions: list[TrainPosition] = []
@@ -933,6 +979,7 @@ class ArrivalsDoc(BaseModel):
 
     observed_at: int
     provenance: Provenance = Field(default_factory=Provenance)
+    disclaimer: str = _disclaimer_field()
     fresh_feeds: list[str] = []
     expected_feeds: list[str] = []
     arrivals: dict[str, list[Arrival]] = Field(default_factory=dict)
@@ -958,6 +1005,7 @@ class PublishedRouteShapes(BaseModel):
     model_config = ConfigDict(extra="ignore", frozen=True)
 
     provenance: Provenance = Field(default_factory=Provenance)
+    disclaimer: str = _disclaimer_field()
     # RDP simplification tolerance in degrees. At NYC latitudes (~40.7°N)
     # 0.0001° ≈ 8-11 m.
     tolerance_degrees: float
@@ -980,6 +1028,7 @@ class Snapshot(BaseModel):
         "Published by Momentarily (https://feed.momentarily.nyc). "
         "Not affiliated with the MTA."
     )
+    disclaimer: str = _disclaimer_field()
     # Declares which sources are populated this run.
     supported_modes: list[str] = []
     freshness: Freshness = Field(default_factory=Freshness)

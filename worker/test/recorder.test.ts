@@ -219,7 +219,7 @@ async function indexAt(scheduledAt: number, startedAtMs: number): Promise<{ inde
 async function expectHealth(scheduledAt: number, startedAtMs: number, writeFailures: Record<string, number>): Promise<void> {
   const observedAt = Math.floor(startedAtMs / 1000);
   const key = `archive/health/${utcDay(observedAt)}/${scheduledAt}-${startedAtMs}.json`;
-  expect(JSON.parse(text(await bytesAt(key)))).toEqual({ observed_at: observedAt, write_failures: writeFailures });
+  expect(JSON.parse(text(await bytesAt(key)))).toEqual({ observed_at: observedAt, write_failures: writeFailures, live_objects_writer: 'live_clock' });
 }
 
 function fetchOf(tick: CollectorTick, source: FeedFetch['source']): FeedFetch {

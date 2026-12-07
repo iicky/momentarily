@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import Nav from "../Nav";
-import { bulletTextColor } from "../ui";
+import { DataNotice, bulletTextColor } from "../ui";
 import { fetchSnapshot, fetchTrains, fmtAgo } from "@/lib/feed";
 import type { TrainsFeed } from "@/lib/feed";
 import { edgePath, fetchDiagram } from "@/lib/diagram";
@@ -40,6 +40,9 @@ import type { RouteSelection } from "@/lib/routeFilter";
 import type { Snapshot } from "@/lib/types";
 
 const POLL_MS = 60_000;
+// v1/trains.json is republished every 15 s (the snapshot every 5 min), so the
+// trains overlay polls on that cadence while it is shown.
+const TRAINS_POLL_MS = 15_000;
 
 const ZOOM_MAX = 24;
 
@@ -123,9 +126,10 @@ export default function MapPage() {
 
   // The train object is the largest surface this page reads and three of the
   // four overlays have no use for it, so it is fetched only while its own
-  // overlay is selected, then polled like the snapshot — it is republished on
-  // the same tick cadence. It never sets `err`: a 404 is a normal state for an
-  // object that may not be published yet, and it must not take down the map.
+  // overlay is selected, then polled every TRAINS_POLL_MS — it is republished
+  // every 15 s, on its own clock. It never sets `err`: a 404 is a normal state
+  // for an object that may not be published yet, and it must not take down the
+  // map.
   useEffect(() => {
     if (overlayId !== "trains") return;
     let alive = true;
@@ -134,7 +138,7 @@ export default function MapPage() {
       if (alive) setTrains(feed);
     };
     load();
-    const id = setInterval(load, POLL_MS);
+    const id = setInterval(load, TRAINS_POLL_MS);
     return () => {
       alive = false;
       clearInterval(id);
@@ -307,6 +311,7 @@ export default function MapPage() {
         )}{" "}
         · <Link href="/map/trip">per-line trip view</Link>
       </div>
+      <DataNotice />
 
       {err && <div className="error">Failed to load: {err}</div>}
 

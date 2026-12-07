@@ -31,6 +31,7 @@ from momentarily.gtfs.static import (
 )
 from momentarily.hmm import EmissionParams, HMMParams
 from momentarily.provenance import code_provenance
+from momentarily.schema import DISCLAIMER
 from training.dwell import DwellQuantiles
 from training.gtfs_archive import digest_of
 from training.headway import (
@@ -658,6 +659,7 @@ def write_route_shapes(
         return 0, False
     doc = {
         "provenance": code_provenance(),
+        "disclaimer": DISCLAIMER,
         "tolerance_degrees": tolerance,
         "feed_version": feed_version,
         "shapes": shapes_doc,

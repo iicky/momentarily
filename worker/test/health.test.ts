@@ -38,6 +38,7 @@ vi.mock('../src/fetch', async (importOriginal) => {
 import { FEEDS, STATIONS_FEED, TRIP_UPDATE_FEEDS } from '../src/fetch';
 import worker from '../src/index';
 import type { Env } from '../src/index';
+import type { LiveStats, OutcomeCounts } from '../src/live';
 
 // --- fake R2 bucket with etag CAS support (matches r2.ts's conditionalPut),
 // plus a `failPrefixes` set a test can populate to force `put` to reject for
@@ -155,6 +156,7 @@ describe('scheduled: write-failure counter (archive/health/)', () => {
     expect(jsonAt(store, healthKey(BOUNDARY_AT))).toEqual({
       observed_at: BOUNDARY_AT,
       write_failures: {},
+      live_objects_writer: 'live_clock',
     });
   });
 
@@ -180,6 +182,7 @@ describe('scheduled: write-failure counter (archive/health/)', () => {
     expect(jsonAt(store, healthKey(BOUNDARY_AT))).toEqual({
       observed_at: BOUNDARY_AT,
       write_failures: { predictions_write: 1 },
+      live_objects_writer: 'live_clock',
     });
   });
 
@@ -196,10 +199,12 @@ describe('scheduled: write-failure counter (archive/health/)', () => {
     expect(jsonAt(store, healthKey(BOUNDARY_AT))).toEqual({
       observed_at: BOUNDARY_AT,
       write_failures: { predictions_write: 1 },
+      live_objects_writer: 'live_clock',
     });
     expect(jsonAt(store, healthKey(NEXT_BOUNDARY_AT))).toEqual({
       observed_at: NEXT_BOUNDARY_AT,
       write_failures: { predictions_write: 1 },
+      live_objects_writer: 'live_clock',
     });
     // The rest of the pipeline kept publishing fresh data both ticks — this
     // is precisely the "feed stays fresh while training inputs quietly stop
@@ -220,6 +225,7 @@ describe('scheduled: write-failure counter (archive/health/)', () => {
     expect(jsonAt(store, healthKey(BOUNDARY_AT))).toEqual({
       observed_at: BOUNDARY_AT,
       write_failures: { alerts_liveness: 1 },
+      live_objects_writer: 'live_clock',
     });
     // Predictions, on an unrelated prefix, still wrote fine.
     expect(keysWithPrefix(store, 'v1/predictions/').length).toBeGreaterThan(0);
@@ -248,15 +254,16 @@ describe('scheduled: write-failure counter (archive/health/)', () => {
     expect(health.write_failures.stations_cache_write).toBe(1);
   });
 
-  test('an OFF-BOUNDARY arrivals publish failure is still counted — the per-minute path archives its own health record before returning', async () => {
+  test('an OFF-BOUNDARY arrivals sample archive failure is still counted — the per-minute path archives its own health record before returning', async () => {
     const { bucket, store, failPrefixes } = fakeBucket();
     const env: Env = { MOMENTARILY: bucket };
     // Minute 3: the 5-minute pipeline (and its step-10 health archive) is
-    // skipped. v1/arrivals.json still publishes every minute, so its failure
-    // must reach a health record via the early-return epilogue — otherwise a
-    // persistent 1-minute publish failure is invisible on 4 of every 5 ticks.
+    // skipped. The per-minute arrivals sample is still archived every minute,
+    // so its failure must reach a health record via the early-return epilogue —
+    // otherwise a persistent 1-minute archive failure is invisible on 4 of
+    // every 5 ticks.
     const NON_BOUNDARY_AT = BOUNDARY_AT + 180;
-    failPrefixes.add('v1/arrivals.json');
+    failPrefixes.add('archive/arrivals/');
 
     const err = vi.spyOn(console, 'error').mockImplementation(() => {});
     try {
@@ -268,10 +275,106 @@ describe('scheduled: write-failure counter (archive/health/)', () => {
     // The 5-minute pipeline did not run this tick...
     expect(store.has('v1/snapshot.json')).toBe(false);
     // ...but the off-boundary tick still archived its health record, and the
-    // arrivals publish failure is counted in it.
+    // arrivals archive failure is counted in it.
     expect(jsonAt(store, healthKey(NON_BOUNDARY_AT))).toEqual({
       observed_at: NON_BOUNDARY_AT,
-      write_failures: { arrivals_publish: 1 },
+      write_failures: { arrivals_archive: 1 },
+      live_objects_writer: 'live_clock',
+    });
+  });
+});
+
+describe('scheduled: the live publisher\'s state in the health record', () => {
+  const NON_BOUNDARY_AT = 1_704_067_380; // minute 3: the per-minute path only
+  const BOUNDARY_AT = 1_704_067_200;
+
+  const counts = (over: Partial<OutcomeCounts> = {}): OutcomeCounts => ({
+    published: 0, newer_stored: 0, not_writer: 0, no_feed: 0, fenced: 0, failed: 0, ...over,
+  });
+
+  /** A LIVE_CLOCK binding whose object answers /report with `report`. */
+  function liveClock(report: (() => Promise<Response>)): { ns: DurableObjectNamespace; reports: () => number } {
+    let reports = 0;
+    const stub = {
+      async fetch(url: string) {
+        if (url.endsWith('/report')) {
+          reports += 1;
+          return report();
+        }
+        return Response.json({ rearmed: false });
+      },
+    };
+    const ns = { idFromName: () => ({}), get: () => stub } as unknown as DurableObjectNamespace;
+    return { ns, reports: () => reports };
+  }
+
+  const stats: LiveStats = {
+    ticks: 4,
+    skipped: 1,
+    errors: 0,
+    arrivals: counts({ published: 2, failed: 2 }),
+    trains: counts({ published: 3, failed: 1 }),
+    last_arrivals_at: NON_BOUNDARY_AT - 20,
+    last_trains_at: NON_BOUNDARY_AT - 5,
+  };
+
+  test.each([NON_BOUNDARY_AT, BOUNDARY_AT])('the record carries the ticks, outcomes and publish ages since the last one, failures also as write_failures (minute %i)', async (at) => {
+    const { bucket, store } = fakeBucket();
+    const live = liveClock(async () => Response.json({ ...stats, last_arrivals_at: at - 20, last_trains_at: at - 5 }));
+    const env: Env = { MOMENTARILY: bucket, LIVE_CLOCK: live.ns };
+    fetchState.jsonByUrl.set(FEEDS.alerts, { entity: [] });
+    fetchState.jsonByUrl.set(STATIONS_FEED, []);
+
+    await runTick(env, at);
+
+    expect(live.reports()).toBe(1);
+    expect(jsonAt(store, healthKey(at))).toEqual({
+      observed_at: at,
+      write_failures: { arrivals_publish: 2, trains_publish: 1 },
+      live_objects_writer: 'live_clock',
+      live: {
+        ticks: 4,
+        skipped: 1,
+        errors: 0,
+        arrivals: counts({ published: 2, failed: 2 }),
+        trains: counts({ published: 3, failed: 1 }),
+        arrivals_age_s: 20,
+        trains_age_s: 5,
+      },
+    });
+  });
+
+  test('a publisher that never published reports null ages', async () => {
+    const { bucket, store } = fakeBucket();
+    const live = liveClock(async () => Response.json({
+      ...stats, arrivals: counts(), trains: counts(), last_arrivals_at: null, last_trains_at: null,
+    }));
+    await runTick({ MOMENTARILY: bucket, LIVE_CLOCK: live.ns }, NON_BOUNDARY_AT);
+
+    const record = jsonAt(store, healthKey(NON_BOUNDARY_AT)) as { live: { arrivals_age_s: unknown; trains_age_s: unknown } };
+    expect(record.live.arrivals_age_s).toBeNull();
+    expect(record.live.trains_age_s).toBeNull();
+  });
+
+  test.each([
+    ['an error answer', async () => new Response('down', { status: 500 })],
+    ['a malformed answer', async () => Response.json({ ticks: 'many' })],
+    ['an unreachable object', async () => { throw new Error('unreachable'); }],
+  ])('%s: the minute still runs and its record says live: null', async (_label, answer) => {
+    const { bucket, store } = fakeBucket();
+    const live = liveClock(answer);
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      await runTick({ MOMENTARILY: bucket, LIVE_CLOCK: live.ns }, NON_BOUNDARY_AT);
+    } finally {
+      warn.mockRestore();
+    }
+
+    expect(jsonAt(store, healthKey(NON_BOUNDARY_AT))).toEqual({
+      observed_at: NON_BOUNDARY_AT,
+      write_failures: {},
+      live_objects_writer: 'live_clock',
+      live: null,
     });
   });
 });

@@ -1,18 +1,18 @@
 /**
  * arrivals.json: the published sibling artifact to snapshot.json — the per-stop
  * upcoming-arrivals countdown, at its own URL rather than a Snapshot field and
- * on the 1-minute cron rather than the 5-minute pipeline (see arrivals.ts's
- * PublishedArrivals doc comment). This file covers buildArrivals/publishArrivals
- * in isolation, plus that the built per-stop map validates against the committed
- * contract schema. The fail-soft publish gate (all-feeds-failed vs. partial) and
- * the "publishes every minute, both objects on a boundary" cadence are covered
- * end-to-end through the real scheduled() handler in index.test.ts, where the
- * decision to call publishArrivals at all is made.
+ * on the live publisher's 15 s tick rather than the 5-minute pipeline (see
+ * snapshot.ts's PublishedArrivals doc comment). This file covers
+ * buildArrivals/publishArrivals in isolation, plus that the built per-stop map
+ * validates against the committed contract schema. The fail-soft publish gate
+ * (all-feeds-failed vs. partial) and the 15 s cadence are covered in
+ * live.test.ts, where the decision to call publishArrivals at all is made.
  */
 
 import Ajv2020 from 'ajv/dist/2020';
 import { describe, expect, test } from 'vitest';
 
+import { DISCLAIMER } from '../../shared/notice';
 import schema from '../../schema/snapshot.schema.json';
 import { buildArrivals, publishArrivals } from '../src/snapshot';
 import type { TripLite } from '../src/gtfsrt';
@@ -36,6 +36,10 @@ function fakeBucket() {
   let seq = 0;
   return {
     bucket: {
+      async get(key: string) {
+        const rec = store.get(key);
+        return rec ? { etag: rec.etag, customMetadata: rec.customMetadata ?? {}, text: async () => rec.body } : null;
+      },
       async head(key: string) {
         const rec = store.get(key);
         return rec ? { etag: rec.etag, customMetadata: rec.customMetadata ?? {} } : null;
@@ -79,6 +83,11 @@ describe('buildArrivals', () => {
     });
   });
 
+  test('carries the MTA-terms data notice', () => {
+    const arr = buildArrivals(NOW, SAMPLE_TRIPS, ['nqrw'], ['ace', 'nqrw']);
+    expect(arr.disclaimer).toBe(DISCLAIMER);
+  });
+
   test('a complete feed set (fresh_feeds === expected_feeds) with no upcoming trains is a genuine "none due" reading', () => {
     const arr = buildArrivals(NOW, [], ['ace', 'nqrw'], ['ace', 'nqrw']);
     expect(arr.fresh_feeds).toEqual(arr.expected_feeds);
@@ -94,17 +103,17 @@ describe('buildArrivals', () => {
 });
 
 describe('publishArrivals', () => {
-  test('writes to v1/arrivals.json with a short per-minute cache-control, not the 5-minute artifacts\' policy', async () => {
+  test('writes to v1/arrivals.json with the live objects\' 5 s browser cache, not the snapshot\'s policy', async () => {
     const { bucket, store } = fakeBucket();
     const arr = buildArrivals(NOW, SAMPLE_TRIPS, ['nqrw'], ['nqrw']);
-    await publishArrivals(bucket, arr);
+    await publishArrivals(bucket, arr, 'live_clock');
 
     const rec = store.get('v1/arrivals.json');
     expect(rec).toBeDefined();
-    expect(JSON.parse(rec!.body)).toEqual(arr);
+    expect(JSON.parse(rec!.body)).toEqual({ ...arr, writer: 'live_clock', writer_epoch: 0 });
     expect(rec!.httpMetadata?.contentType).toBe('application/json');
-    // Deliberately shorter than snapshot.json/trains.json (max-age=60,s-maxage=300).
-    expect(rec!.httpMetadata?.cacheControl).toBe('public, max-age=30, s-maxage=30');
+    // Shorter than snapshot.json (max-age=60, s-maxage=300): republished every 15 s.
+    expect(rec!.httpMetadata?.cacheControl).toBe('public, max-age=5');
   });
 
   test('an older observation never replaces a newer one', async () => {
@@ -113,13 +122,13 @@ describe('publishArrivals', () => {
     const { bucket, store } = fakeBucket();
     const newer = buildArrivals(NOW + 26, SAMPLE_TRIPS, ['nqrw'], ['nqrw']);
     const older = buildArrivals(NOW, SAMPLE_TRIPS, [], ['nqrw']);
-    expect(await publishArrivals(bucket, newer)).toBe(true);
-    expect(await publishArrivals(bucket, older)).toBe(false);
-    expect(JSON.parse(store.get('v1/arrivals.json')!.body)).toEqual(newer);
+    expect(await publishArrivals(bucket, newer, 'live_clock')).toBe('published');
+    expect(await publishArrivals(bucket, older, 'live_clock')).toBe('newer_stored');
+    expect(JSON.parse(store.get('v1/arrivals.json')!.body)).toEqual({ ...newer, writer: 'live_clock', writer_epoch: 0 });
     // A later observation still publishes.
     const later = buildArrivals(NOW + 60, SAMPLE_TRIPS, ['nqrw'], ['nqrw']);
-    expect(await publishArrivals(bucket, later)).toBe(true);
-    expect(JSON.parse(store.get('v1/arrivals.json')!.body)).toEqual(later);
+    expect(await publishArrivals(bucket, later, 'live_clock')).toBe('published');
+    expect(JSON.parse(store.get('v1/arrivals.json')!.body)).toEqual({ ...later, writer: 'live_clock', writer_epoch: 0 });
   });
 });
 

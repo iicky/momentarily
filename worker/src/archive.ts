@@ -40,6 +40,8 @@
  * (~3 PUTs/hour × 24 = 72/day) so no dedupe needed yet.
  */
 
+import type { LiveHealth } from './live';
+import type { LiveObjectsWriter } from './writer';
 import { createOnce } from './r2';
 import type { LastSeen } from './state';
 import type { ServiceRow } from './trip_updates';
@@ -237,17 +239,37 @@ export type WriteFailureCounts = Record<string, number>;
  * Keyed by the run exactly like archiveAlertsLiveness — see that function's
  * comment for why an overlapping/retried tick keeps both records rather than
  * overwriting.
+ *
+ * `live_objects_writer` names which writer owned v1/arrivals.json and
+ * v1/trains.json for the run, as the shared marker (writer.ts) said when the
+ * run started: `live_clock` (the live publisher, the default) or `minute_run`
+ * (LIVE_PUBLISHER = "off", the forward-revert path); null when the marker
+ * could not be read.
+ *
+ * `live`, present when the Worker has a live publisher binding, is that
+ * object's state since the previous record (live.ts `readLiveHealth`): its
+ * wakes, per-object publish outcomes, and the age of each object's last
+ * successful publish; null when the object did not answer. Its publish
+ * failures are also counted in `write_failures` as `arrivals_publish` and
+ * `trains_publish`.
  */
 export async function archiveHealth(
   bucket: R2Bucket,
   writeFailures: WriteFailureCounts,
   observedAt: number,
   runId: string,
+  liveObjectsWriter: LiveObjectsWriter | null,
+  live?: LiveHealth | null,
 ): Promise<void> {
   await putRunObject(
     bucket,
     runArchiveKey('archive/health', observedAt, runId, '.json'),
-    JSON.stringify({ observed_at: observedAt, write_failures: writeFailures }),
+    JSON.stringify({
+      observed_at: observedAt,
+      write_failures: writeFailures,
+      live_objects_writer: liveObjectsWriter,
+      ...(live !== undefined ? { live } : {}),
+    }),
     { contentType: 'application/json' },
   );
 }

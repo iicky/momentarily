@@ -18,6 +18,7 @@
 import type { Provenance } from './buildinfo';
 import { codeProvenance } from './buildinfo';
 import type { StationOut } from './stations_static';
+import { DISCLAIMER } from '../../shared/notice';
 
 export const ENTRANCES_KEY = 'v1/entrances.json';
 
@@ -68,6 +69,8 @@ export interface EntrancesCoverage {
 export interface PublishedEntrances {
   fetched_at: number;
   provenance: Provenance;
+  /** The MTA-terms data notice (shared/notice.ts). */
+  disclaimer: string;
   coverage: EntrancesCoverage;
   /** Keyed by gtfs_stop_id — entrances that matched a station directly. */
   entrances: Record<string, EntranceOut[]>;
@@ -244,6 +247,7 @@ export function buildEntrances(
   return {
     fetched_at: fetchedAt,
     provenance: codeProvenance(),
+    disclaimer: DISCLAIMER,
     coverage,
     entrances,
     complex_entrances: complexEntrances,

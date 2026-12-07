@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { PageHeader } from "../ui";
+import { DataNotice, PageHeader } from "../ui";
 import { fmtAgo } from "@/lib/feed";
 import { useSnapshot } from "../useData";
 
@@ -18,20 +18,21 @@ export default function AboutPage() {
       <div style={{ maxWidth: 680 }}>
         <h2 className="grp">What this is</h2>
         <p>
-          Momentarily is a live status board for the New York City subway. It
-          watches where the trains actually are, minute to minute, and says
-          whether each line is running normally, disrupted, or suspended. It is a
-          public, independent project. It is not affiliated with the MTA.
+          Momentarily is a status board for the New York City subway. It reads
+          where the MTA reports the trains to be and says whether each line is
+          running normally, disrupted, or suspended. It is a public, independent
+          project. It is not affiliated with or endorsed by the MTA.
         </p>
 
         <h2 className="grp">Where the data comes from</h2>
         <p>
           Every reading is built from the MTA&apos;s own public feeds: the
-          GTFS-RT vehicle positions (where each train is right now), the GTFS-RT
+          GTFS-RT vehicle positions (where the MTA reports each train), the GTFS-RT
           service alerts (what the MTA is announcing), and the
           elevator-and-escalator status feed. These feeds are public and need no
           API key. We add no private data.
         </p>
+        <DataNotice />
         {snap?.attribution && <p className="grp-note">{snap.attribution}</p>}
 
         <h2 className="grp">How status is decided</h2>

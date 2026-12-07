@@ -11942,3 +11942,146 @@ are real skips. The artifact share at 3 or more times the normal is 58% to
 19 of the 34 spans with 6 or more dropped trains are real bypasses, all with
 31 or more trains. The other 15 are stopping trains. Bypass needs trip-update
 removal or SKIPPED, not a train count.
+
+## 2026-12-07 live-publisher-15s
+
+origin: agent
+
+`v1/arrivals.json` and `v1/trains.json` now come from a Durable Object alarm
+every 15 s instead of the minute run (arrivals every minute, trains every
+five). One fetch of each GTFS-RT feed per tick, one decode for both objects,
+a lease in the object so ticks never overlap, and the existing
+newer-`observed_at` CAS on both writes (trains had none before). The minute
+run keeps the per-minute arrivals sample for ETA grading. Both objects now
+send `Cache-Control: public, max-age=5`. There is no edge cache, so
+`s-maxage` never had an effect.
+
+Measured tick wall time under local `wrangler dev` (local workerd and R2, live
+MTA feeds from a home connection): 37 ticks in a row, all 15 s apart, all
+published both objects; p50 151 ms, p95 347 ms, max 702 ms. This replaces the
+2 s guess. Production R2 calls are slower than local ones; that part is not
+measured.
+
+Cost per 30-day month, Workers Paid assumed, at overage rates (an upper
+bound; the included allowances cover all of the Durable Object lines):
+172,800 ticks. DO requests 216,000 (alarms plus one cron re-arm check a
+minute), about $0.03. DO duration 3,300 GB-s at p50 and 7,500 GB-s at p95,
+$0.04 to $0.09 (400,000 included). SQLite rows written about 518,000, $0.52
+(50 M included). R2 net of the writes the minute run no longer makes: Class A
++293,760, $1.32; Class B +302,400, $0.11. About $2.10 a month at most, about
+$1.45 if the DO allowances are unused, which is the likely case. MTA load per
+feed goes from 1 to 5 fetches a minute.
+
+Reads: the map's trains overlay now polls every 15 s while shown (it was 60 s).
+That adds 180 Worker requests and 180 R2 Class B reads per viewer-hour, about
+$0.00012 per viewer-hour at paid rates. No viz surface reads arrivals.json.
+
+## 2026-12-07 mta-data-notice
+
+origin: agent
+
+Every published v1 object now carries a `disclaimer` string next to its
+`provenance`: `snapshot.json`, `arrivals.json`, `trains.json`,
+`entrances.json` and `route_shapes.json`. The site shows the same text under
+the subtitle of every page with live data (status, map, lines, station, trip,
+commutes) and in the data section of /about. The text:
+
+> Momentarily obtains this data from MTA servers and redistributes it from its
+> own servers. It may not be real time: it can lag the MTA's live data by more
+> than a minute. It is not guaranteed to be accurate, complete or timely.
+> Momentarily is not affiliated with or endorsed by the MTA.
+
+It implements these terms of the MTA data feed terms and conditions
+(https://www.mta.info/developers/terms-and-conditions, updated Mar 13, 2024,
+read 2026-12-07):
+
+- Term 2: "You may, however, indicate the data was obtained by you from an MTA
+  server and is stored on your own server. When using MTA Real-Time data feeds,
+  if there is a lag time of more than 1 minute between the real time of the MTA
+  data and the actual time of the MTA data as accessed from your server, you
+  will also indicate the information provided by your app to the end-user may
+  not be real time because of the lag time between the real time of the MTA
+  data and the MTA data as provided by you."
+- Term 3: "You will not state or imply that the data is accurate, complete, or
+  timely. You may however, state that you obtained the data from MTA and,
+  through your own server, are redistributing it."
+
+Why every feed: the snapshot is built every 5 minutes, so its lag is always
+over 1 minute. Arrivals and trains publish every 15 s, but a late run or an MTA
+feed stall can still push them past 60 s. Entrances (daily, from the MTA's
+dataset on data.ny.gov) and route shapes (weekly, GTFS static) are not
+real-time feeds, but they are still MTA data we redistribute, so term 3 applies
+and one text for all objects is simpler for consumers.
+
+The text is defined once for TypeScript (shared/notice.ts, used by the Worker
+and the site) and once in Python (momentarily.schema.DISCLAIMER, used by the
+route shapes publisher and as the schema default). A Worker test pins the two
+against the committed schemas. The field is additive, so it stays in v1 with
+no version bump; `attribution` is unchanged. Copy that implied timeliness was
+changed: "Live NYC subway status" (status subtitle and site metadata), "a live
+status board ... minute to minute" and "where each train is right now" on
+/about, the station page's "Live status" heading, the trip page's "how it is
+moving right now", the commutes empty-state "with live status", and the trip
+verdict tag "Best right now" (now "Best route").
+
+## 2026-12-07 live-publisher-forward-revert
+
+origin: agent
+
+The 15 s live publisher added migration `v2` (new Durable Object class
+`LiveClock`). Cloudflare's rollback rule
+(https://developers.cloudflare.com/workers/configuration/versions-and-deployments/rollbacks/,
+"Bindings"): "rollbacks will not be allowed if: A Durable Object class
+lifecycle change (via `exports` or the legacy `migrations` array) has occurred
+between the version in the active deployment and the version selected to roll
+back to." So after this deploy we cannot roll back to a Worker without
+`LiveClock`; the only way back is forward.
+
+The forward path is one plain `[vars]` value, `LIVE_PUBLISHER` (default
+`"on"`). `"off"`: the cron stops re-arming `LiveClock`, its next wake deletes
+its alarm and publishes nothing, and the minute run publishes
+`v1/arrivals.json` every minute and `v1/trains.json` on each 5-minute tick as
+before, with the same `observed_at` CAS. The class and migration stay. Each
+health record names the active writer (`live_objects_writer`). A re-armed
+alarm now fires at once instead of on the next 15 s grid instant, so switching
+back on leaves at most one cron interval without a live write. Procedure in
+worker/README.md, "Turning the live publisher off".
+
+## 2026-12-07 live-writer-marker
+
+origin: agent
+
+Release review round 11 found that the `LIVE_PUBLISHER` switch did not stop
+the 15 s publisher at once. Cloudflare's rule
+(https://developers.cloudflare.com/durable-objects/deployments/durable-objects-code-updates/):
+"By default, Durable Objects defer code updates for up to 300 seconds (5
+minutes) to give in-flight requests time to finish. An active object can keep
+running its current code until it hibernates or reaches this delay." An
+active `LiveClock` kept its old code and its old `env` ("on") and kept
+publishing beside the new "off" minute run. The reverse flip could leave no
+writer for about 2 minutes, and the watchdog `MinuteClock` runs the minute body
+with its own, possibly old, `env` too.
+
+Wrangler finding: the pinned Wrangler 4.90.1 cannot set an immediate update.
+Its bundle has no `code_update_strategy` handling (a
+`[durable_objects.code_update_strategy]` table is silently ignored by
+`wrangler deploy --dry-run`), and `--durable-objects-code-update-mode immediate`
+fails with "Unknown arguments". The CI deploy job runs the same
+`wrangler deploy`, so it would not honour either. Neither is used.
+
+Fix: the writer is a shared R2 marker, `state/live_writer.json` (`writer`,
+`epoch`, `fenced`), and only the cron's control step changes it, because a
+Cron Trigger always runs the new code and `env`. On a flip it bumps the epoch
+by etag CAS and rewrites both live objects for the new writer. Every publisher
+of any version reads the marker between a `head` and a put conditional on that
+head's etag. Each object now ends with `writer` and `writer_epoch`, so the
+handover rewrite changes the bytes and the etag (an R2 etag is the body's MD5).
+A publish that passed its check before a handover therefore cannot land after
+it. `LiveClock` follows the marker, not its `env`. The same cron arms it at once
+on a flip back, so the gap is at most one cron minute either way. A lease left
+by a tick killed in a restart no longer holds up the next wake. The staleness
+check reads `writer` and allows 420 s for minute-run trains.
+
+Cost of the marker reads, at R2 Class B overage ($0.36 per million): about
+650,000 a month (3 a live tick, 3 a cron minute), about $0.23, inside the
+10 million Class B reads R2 includes each month.

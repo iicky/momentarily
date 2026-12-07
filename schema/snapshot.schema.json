@@ -712,6 +712,7 @@
         },
         "severity_max": {
           "default": 0,
+          "description": "Highest raw MTA alert sort_order among lines reading disrupted or suspended. MTA sort order is a display order, not a severity scale (Reroute 32 sorts above Severe Delays 30); rank lines by SystemStatus.most_degraded_line instead.",
           "title": "Severity Max",
           "type": "integer"
         }
@@ -1894,6 +1895,7 @@
             }
           ],
           "default": null,
+          "description": "The line reading disrupted or suspended with the worst condition tier: suspended, then Severe Delays, then a plain delay alert; ties within a tier go to the higher MTA alert sort_order.",
           "title": "Most Degraded Line"
         },
         "most_recovered_line": {
@@ -2040,6 +2042,12 @@
     },
     "compat": {
       "$ref": "#/$defs/Compat"
+    },
+    "disclaimer": {
+      "default": "Momentarily obtains this data from MTA servers and redistributes it from its own servers. It may not be real time: it can lag the MTA's live data by more than a minute. It is not guaranteed to be accurate, complete or timely. Momentarily is not affiliated with or endorsed by the MTA.",
+      "description": "The MTA data notice: the data comes from MTA servers and is redistributed from Momentarily's; it may not be real time and is not guaranteed to be accurate, complete or timely. Show it to anyone you show this data to.",
+      "title": "Disclaimer",
+      "type": "string"
     },
     "equipment": {
       "default": [],

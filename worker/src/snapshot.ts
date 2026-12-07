@@ -13,8 +13,9 @@
  * no grade. Its feed lineage is published like every other surface's, on
  * `freshness.vehicle_positions`.
  *
- * Output is publicly readable at https://feed.momentarily.nyc/v1/snapshot.json
- * via the R2 custom domain. Cache headers per ADR (max-age=60, s-maxage=300).
+ * Output is publicly readable at https://feed.momentarily.nyc/v1/snapshot.json,
+ * served by the Worker from R2 (no edge cache in front of it, so only the
+ * browser-facing `max-age` of the stored Cache-Control applies).
  *
  * `trains` (buildTrains/publishTrains below) is published separately, at
  * v1/trains.json, rather than embedded as a Snapshot field: at ~700
@@ -22,10 +23,10 @@
  * the worker's vehicles.test.ts) to every fetch, and the canonical snapshot
  * consumer (homeassistant-mta-subway, polling many installs every few
  * minutes) never reads it — charging every install that bandwidth forever
- * for a feature only the /map overlay uses is the wrong trade. It carries
- * the same cache policy and its own observed_at + provenance, so a consumer
- * holding only that object can still say which build produced it and how
- * stale it is.
+ * for a feature only the /map overlay uses is the wrong trade. It is
+ * republished every 15 s by the live publisher (live.ts), with arrivals.json,
+ * and carries its own observed_at + provenance, so a consumer holding only
+ * that object can still say which build produced it and how stale it is.
  */
 
 import type { RouteRoll } from './alpha';
@@ -67,7 +68,9 @@ import type {
 } from './state';
 import type { TripLite } from './gtfsrt';
 import type { TrainPosition } from './vehicles';
-import { conditionalPut } from './r2';
+import type { LiveObjectsWriter, LivePublish } from './writer';
+import { ARRIVALS_KEY, TRAINS_KEY, publishLive } from './writer';
+import { DISCLAIMER } from '../../shared/notice';
 
 // Above this, the geometric dwell estimate is uninformative — a trained
 // self-loop ≈ 1 means the model has no evidence the regime ever ends (typical
@@ -88,20 +91,10 @@ const FAST_ATTACK_PROB = 0.9;
 const MAX_MOVEMENT_STATE_AGE_SEC = 1800;
 
 const SNAPSHOT_KEY = "v1/snapshot.json";
-const TRAINS_KEY = "v1/trains.json";
-const ARRIVALS_KEY = "v1/arrivals.json";
 
-// Shared by publishSnapshot and publishTrains so the two 5-minute public
-// artifacts can never drift on cache policy — see the ADR reference in the file
-// header comment for where these numbers come from.
+// The 5-minute snapshot's cache policy. s-maxage is kept for a future edge
+// cache; today the Worker serves every read from R2, so only max-age applies.
 const PUBLIC_CACHE_CONTROL = "public, max-age=60, s-maxage=300";
-
-// arrivals.json rides the 1-minute cron, not the 5-minute pipeline, so it takes
-// a deliberately shorter cache than the two artifacts above: a countdown up to
-// five minutes stale is not a countdown, and an edge should hold this ~30s, no
-// longer. Its own constant so a change to one policy can never silently move the
-// other.
-const ARRIVALS_CACHE_CONTROL = "public, max-age=30, s-maxage=30";
 
 export const SCHEMA_VERSION = "1";
 
@@ -611,6 +604,9 @@ export interface Snapshot {
   generated_at: number;
   provenance: Provenance;
   attribution: string;
+  // The MTA-terms data notice (shared/notice.ts), carried by every published
+  // v1 object: may not be real time, no accuracy guarantee, not affiliated.
+  disclaimer: string;
   supported_modes: string[];
   freshness: Freshness;
   alerts: AlertOut[];
@@ -799,6 +795,9 @@ export function buildSnapshot(args: {
   fullInferences?: Map<string, Inference>;
 }): Snapshot {
   const route_status: Record<string, RouteStatusOut> = {};
+  // Each route's severe-only grade (resolveAlertCondition), kept for the system
+  // rollup's most-degraded ranking; never published per route.
+  const severeConditions = new Map<string, string>();
 
   // Use movement state only while it's reasonably fresh; a long vehicle-feed
   // gap shouldn't pin a stale condition on the public surface.
@@ -929,6 +928,7 @@ export function buildSnapshot(args: {
       schedule.isNotScheduled,
       alertsUsable,
     );
+    severeConditions.set(routeId, severe_condition);
     const condition_entered_at =
       condition_source === "alerts" ? (roll?.condition_entered_at ?? null) : null;
     // The recovery climatology serves a route whose SEVERE-ONLY grade is
@@ -994,6 +994,7 @@ export function buildSnapshot(args: {
 
   const system = buildSystemStatus(
     route_status,
+    severeConditions,
     args.routeSnapshots,
     args.stationStatuses ?? {},
   );
@@ -1018,6 +1019,7 @@ export function buildSnapshot(args: {
       ...(provRef !== null ? { prov_ref: provRef } : {}),
     },
     attribution: ATTRIBUTION,
+    disclaimer: DISCLAIMER,
     supported_modes: ["subway"],
     freshness: {
       subway_alerts: args.alertsFreshness,
@@ -1054,46 +1056,56 @@ export function buildSnapshot(args: {
   };
 }
 
+// How bad a published disruption is, coarsest first: a suspension (3) beats a
+// route whose severe-only grade is disrupted — Severe Delays (2) — which beats a
+// route disrupted only by a plain delay alert (1). Routes not reading
+// disrupted/suspended are 0. MTA sort_order is NOT a severity scale (Delays 26,
+// Stops Skipped 29, Severe Delays 30, Reroute 32, Part Suspended 34), so it only
+// breaks ties within a tier.
+function disruptionTier(condition: string, severeCondition: string | undefined): number {
+  if (condition === "suspended") return 3;
+  if (condition !== "disrupted") return 0;
+  return severeCondition === "disrupted" || severeCondition === "suspended" ? 2 : 1;
+}
 
 function buildSystemStatus(
   routeStatuses: Record<string, RouteStatusOut>,
+  severeConditions: ReadonlyMap<string, string>,
   routeSnapshots: Map<string, RouteSnapshot>,
   stationStatuses: Record<string, StationStatus>,
 ): SystemStatus {
   const routes_with_alerts: string[] = [];
   let alert_count = 0;
   let severity_max = 0;
+  let lines_disrupted_count = 0;
+  let most_degraded_line: string | null = null;
+  let mostDegradedTier = 0;
+  let mostDegradedSort = -1;
+  let most_recovered_line: string | null = null;
+  let mostRecoveredEnteredAt = -1;
   for (const [routeId, rs] of Object.entries(routeStatuses)) {
     if (rs.alerts.length > 0) {
       routes_with_alerts.push(routeId);
       alert_count += rs.alerts.length;
     }
-    // severity_max is the alert severity of the worst movement-confirmed
-    // disruption — alerts explain a disruption's severity but never assert one, so
-    // a route reading normal/unknown/not_scheduled folds no alert severity in.
-    if (rs.condition !== "disrupted" && rs.condition !== "suspended") continue;
-    const snap = routeSnapshots.get(routeId);
-    if (snap && snap.severity_max > severity_max)
-      severity_max = snap.severity_max;
-  }
-  routes_with_alerts.sort();
-
-  let lines_disrupted_count = 0;
-  let most_degraded_line: string | null = null;
-  let mostDegradedScore = -1;
-  let most_recovered_line: string | null = null;
-  let mostRecoveredEnteredAt = -1;
-  for (const [routeId, rs] of Object.entries(routeStatuses)) {
     // Count what's published: `condition` is the alert-graded current state.
-    // Rank most-degraded by alert severity (routeSnapshot), most-recovered by
-    // how recently the badge entered normal (condition_entered_at).
-    const disrupted =
-      rs.condition === "disrupted" || rs.condition === "suspended";
-    if (disrupted) {
+    // Rank most-degraded by disruption tier, then by the route's highest MTA
+    // sort_order within a tier; most-recovered by how recently the badge
+    // entered normal (condition_entered_at).
+    const tier = disruptionTier(rs.condition, severeConditions.get(routeId));
+    if (tier > 0) {
       lines_disrupted_count += 1;
-      const score = routeSnapshots.get(routeId)?.severity_max ?? 0;
-      if (score > mostDegradedScore) {
-        mostDegradedScore = score;
+      const sort = routeSnapshots.get(routeId)?.severity_max ?? 0;
+      // severity_max stays the raw MTA max over routes reading
+      // disrupted/suspended: a route reading normal/unknown/not_scheduled folds
+      // no alert sort_order in, even with alerts active.
+      if (sort > severity_max) severity_max = sort;
+      if (
+        tier > mostDegradedTier ||
+        (tier === mostDegradedTier && sort > mostDegradedSort)
+      ) {
+        mostDegradedTier = tier;
+        mostDegradedSort = sort;
         most_degraded_line = routeId;
       }
     } else if (
@@ -1105,6 +1117,7 @@ function buildSystemStatus(
       most_recovered_line = routeId;
     }
   }
+  routes_with_alerts.sort();
 
   return {
     by_mode: {
@@ -2151,6 +2164,7 @@ export async function publishSnapshot(
 export interface PublishedTrains {
   observed_at: number;
   provenance: Provenance;
+  disclaimer: string;
   fresh_feeds: string[];
   expected_feeds: string[];
   positions: TrainPositionOut[];
@@ -2165,6 +2179,7 @@ export function buildTrains(
   return {
     observed_at: observedAt,
     provenance: codeProvenance(),
+    disclaimer: DISCLAIMER,
     fresh_feeds: [...freshFeeds],
     expected_feeds: [...expectedFeeds],
     positions,
@@ -2172,34 +2187,33 @@ export function buildTrains(
 }
 
 /**
- * Publish trains.json alongside (never gating, never gated on) snapshot.json.
+ * Publish trains.json alongside (never gating, never gated on) snapshot.json,
+ * from the live publisher's 15 s tick (live.ts).
  *
- * index.ts is responsible for the fail-soft contract, and it has two distinct
- * failure shapes to honor, not one:
- *   - NO feed decoded this tick (freshFeeds empty): index.ts must not call
+ * The caller is responsible for the fail-soft contract, and it has two
+ * distinct failure shapes to honor, not one:
+ *   - NO feed decoded this tick (freshFeeds empty): the caller must not call
  *     this at all. An all-feeds-failed publish would otherwise write
  *     {positions: []} — indistinguishable from "zero trains in NYC", a
  *     fabrication this surface exists specifically to avoid. The object is
  *     left un-rewritten; a consumer sees the last-good read, with its own
  *     observed_at to judge staleness, never a fabricated empty one.
  *   - SOME feeds decoded (freshFeeds a strict subset of expectedFeeds):
- *     index.ts calls this normally. The object IS published, flagged
+ *     the caller calls this normally. The object IS published, flagged
  *     partial via fresh_feeds/expected_feeds, rather than withheld — a
  *     partial map is still useful, as long as it says so.
  *
  * Unlike publishSnapshot there's no fatal-violation gate here: TrainPosition
- * has no derived floating-point fields that could go non-finite.
+ * has no derived floating-point fields that could go non-finite. Only the
+ * writer the shared marker names publishes, and an older observation never
+ * replaces a newer one (writer.ts `publishLive`).
  */
 export async function publishTrains(
   bucket: R2Bucket,
   trains: PublishedTrains,
-): Promise<void> {
-  await bucket.put(TRAINS_KEY, JSON.stringify(trains), {
-    httpMetadata: {
-      contentType: "application/json",
-      cacheControl: PUBLIC_CACHE_CONTROL,
-    },
-  });
+  writer: LiveObjectsWriter,
+): Promise<LivePublish> {
+  return publishLive(bucket, TRAINS_KEY, trains, writer);
 }
 
 // The v1/arrivals.json artifact's shape — the published per-stop countdown
@@ -2213,16 +2227,17 @@ export async function publishTrains(
 // convention as trains.json and the vehicle/trip-update archives — because
 // `arrivals` alone cannot distinguish "no trains due right now" from "some
 // NYCT line-group feeds failed to fetch or decode, so those stops are silently
-// missing". fresh_feeds names the groups that decoded this tick (index.ts adds
+// missing". fresh_feeds names the groups that decoded this tick (live.ts adds
 // a group only after its trip-update decode actually succeeds); expected_feeds
 // is the full constant set, same order — fresh_feeds.length < expected_feeds
 // .length marks `arrivals` a PARTIAL read, and only equal lengths make an empty
 // `arrivals` a genuine "no upcoming trains". On a tick where NO feed decodes,
-// index.ts skips the publish entirely rather than write that fabrication,
+// live.ts skips the publish entirely rather than write that fabrication,
 // exactly as it does for trains.json.
 export interface PublishedArrivals {
   observed_at: number;
   provenance: Provenance;
+  disclaimer: string;
   fresh_feeds: string[];
   expected_feeds: string[];
   arrivals: Arrivals;
@@ -2237,6 +2252,7 @@ export function buildArrivals(
   return {
     observed_at: observedAt,
     provenance: codeProvenance(),
+    disclaimer: DISCLAIMER,
     fresh_feeds: [...freshFeeds],
     expected_feeds: [...expectedFeeds],
     arrivals: deriveArrivals(trips, observedAt),
@@ -2244,19 +2260,10 @@ export function buildArrivals(
 }
 
 /**
- * R2 custom metadata on arrivals.json: the `observed_at` of the run that
- * published it, readable with a `head`. Metadata, so the object's bytes are
- * the published document alone.
- */
-const ARRIVALS_OBSERVED_AT_METADATA = 'observed_at';
-/** Publish attempts when a concurrent run's write lands between head and put. */
-const ARRIVALS_PUBLISH_ATTEMPTS = 2;
-
-/**
  * Publish arrivals.json alongside (never gating, never gated on) snapshot.json,
- * on the 1-minute cron. index.ts owns the fail-soft contract and its two
- * failure shapes, identical to publishTrains:
- *   - NO trip-update feed decoded this tick (freshFeeds empty): index.ts must
+ * from the live publisher's 15 s tick (live.ts). The caller owns the fail-soft
+ * contract and its two failure shapes, identical to publishTrains:
+ *   - NO trip-update feed decoded this tick (freshFeeds empty): the caller must
  *     NOT call this. An empty `arrivals` published as fresh is indistinguishable
  *     from "no trains due anywhere", the exact fabrication this surface avoids.
  *     The object is left un-rewritten; a consumer keeps reading the last-good
@@ -2265,32 +2272,15 @@ const ARRIVALS_PUBLISH_ATTEMPTS = 2;
  *     via fresh_feeds/expected_feeds — a partial countdown is still useful, as
  *     long as it says which groups are missing.
  *
- * An older observation never replaces a newer one: the write is an etag CAS,
- * skipped when the stored copy's `observed_at` is at or after this one's (a
- * run that fetched earlier but finished later, such as a cron that stalled
- * past a takeover). Returns false when skipped. A stored copy without the
- * stamp (published before it existed) counts as older.
+ * Only the writer the shared marker names publishes, and an older observation
+ * never replaces a newer one (writer.ts `publishLive`).
  */
 export async function publishArrivals(
   bucket: R2Bucket,
   arrivals: PublishedArrivals,
-): Promise<boolean> {
-  const body = JSON.stringify(arrivals);
-  for (let attempt = 0; attempt < ARRIVALS_PUBLISH_ATTEMPTS; attempt++) {
-    const stored = await bucket.head(ARRIVALS_KEY);
-    const storedAt = Number(stored?.customMetadata?.[ARRIVALS_OBSERVED_AT_METADATA]);
-    if (Number.isSafeInteger(storedAt) && storedAt >= arrivals.observed_at) return false;
-    const written = await conditionalPut(
-      bucket,
-      ARRIVALS_KEY,
-      body,
-      stored?.etag ?? null,
-      { contentType: "application/json", cacheControl: ARRIVALS_CACHE_CONTROL },
-      { [ARRIVALS_OBSERVED_AT_METADATA]: String(arrivals.observed_at) },
-    );
-    if (written) return true;
-  }
-  return false;
+  writer: LiveObjectsWriter,
+): Promise<LivePublish> {
+  return publishLive(bucket, ARRIVALS_KEY, arrivals, writer);
 }
 
 // Re-export for the entrypoint to use, no need to import N_STATES directly.

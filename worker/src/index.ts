@@ -30,6 +30,10 @@
  * in a `finally` so it lands whatever the pipeline does. It changes nothing
  * the pipeline publishes or archives.
  *
+ * v1/arrivals.json and v1/trains.json are not published here: the live
+ * publisher (live.ts), a Durable Object alarm, republishes both every 15 s from
+ * its own fetch. The cron only asks it to re-arm a lost alarm (`scheduled`).
+ *
  * Two triggers run that minute body (`runMinute`): the Cron Trigger
  * (`scheduled`) and, for a minute the cron did not run and is no longer
  * running, the watchdog Durable Object's alarm (watchdog.ts). Both claim the
@@ -69,6 +73,9 @@ import {
 import { resolveFeedIdentity } from './gtfs_feed';
 import { Recorder } from './recorder';
 import type { Trigger } from './recorder';
+import { ensureLiveClock, readLiveHealth } from './live';
+import type { LiveObjectsWriter } from './writer';
+import { desiredWriter, readWriter, takeWriter } from './writer';
 import { ALWAYS_HELD, CronLease, HEARTBEAT_MS, claimForCron, minuteSlot, reportCronDone } from './watchdog';
 import type { Lease } from './watchdog';
 import type { TripLite, VehicleLite } from './gtfsrt';
@@ -126,8 +133,8 @@ import {
   TICK_SECONDS,
   buildArrivals,
   buildSnapshot,
-  resolveAlertCondition,
   buildTrains,
+  resolveAlertCondition,
   publishArrivals,
   publishSnapshot,
   publishTrains,
@@ -182,6 +189,19 @@ export interface Env {
    * cron runs its minute.
    */
   MINUTE_CLOCK?: DurableObjectNamespace;
+  /**
+   * The live publisher (live.ts), whose alarm publishes arrivals.json and
+   * trains.json every 15 s. Optional for the same reason as MINUTE_CLOCK; an
+   * absent binding means nothing publishes those two objects.
+   */
+  LIVE_CLOCK?: DurableObjectNamespace;
+  /**
+   * The forward-revert switch for the live publisher (wrangler.toml [vars]).
+   * "off" hands v1/arrivals.json and v1/trains.json to the minute run;
+   * anything else, or unset, is "on". Read only by the cron's control step,
+   * which records it in the shared writer marker (writer.ts).
+   */
+  LIVE_PUBLISHER?: string;
 }
 
 // Only this prefix is served publicly. Everything else in the bucket (state/,
@@ -286,6 +306,42 @@ export async function runMinute(
   const failWrite = (key: string): void => {
     writeFailures[key] = (writeFailures[key] ?? 0) + 1;
   };
+  // Which writer owns v1/arrivals.json and v1/trains.json this run, from the
+  // shared marker (writer.ts), never from this run's own `env`: the watchdog
+  // runs this body with its Durable Object's env, which can be a deploy behind.
+  // The live publisher (live.ts) is the default; with the minute run named
+  // (LIVE_PUBLISHER = "off", applied by the cron's control step) this run
+  // publishes both objects in step 0b and step 6c, as before the live
+  // publisher, and each publish checks the marker again at the write. A
+  // marker that cannot be read publishes nothing.
+  let liveObjectsWriter: LiveObjectsWriter | null = null;
+  try {
+    liveObjectsWriter = (await readWriter(env.MOMENTARILY)).marker.writer;
+  } catch (err) {
+    console.error('writer marker read failed; this run publishes neither live object:', err);
+  }
+  const minuteRunPublishes = liveObjectsWriter === 'minute_run';
+  // The live publisher's state for this run's health record (live.ts). Asked
+  // now, in parallel with the whole minute, and only awaited at the health
+  // write, so it never holds up a stage; it never rejects and gives up after a
+  // few seconds (the record then says `live: null`). Read in both modes, so a
+  // switched-off publisher that still ticks shows up.
+  const liveHealth = readLiveHealth(env, observedAt);
+  const archiveRunHealth = async (runId: string): Promise<void> => {
+    const live = await liveHealth;
+    if (live) {
+      if (live.arrivals.failed > 0) writeFailures.arrivals_publish = (writeFailures.arrivals_publish ?? 0) + live.arrivals.failed;
+      if (live.trains.failed > 0) writeFailures.trains_publish = (writeFailures.trains_publish ?? 0) + live.trains.failed;
+    }
+    await archiveHealth(
+      env.MOMENTARILY,
+      writeFailures,
+      observedAt,
+      runId,
+      liveObjectsWriter,
+      live,
+    );
+  };
 
   // --- Step 0: per-minute vehicle trace, and the 5-minute pipeline gate ---
   //
@@ -303,8 +359,8 @@ export async function runMinute(
   // 0), reading/writing vehicle_stops.json exactly as often as before this
   // change and seeing exactly the same inputs.
   //
-  // TWO things now run every minute past the trace: step 0b (arrivals) and
-  // step 0c (segment judging). Both are deliberately kept off the 5-minute
+  // TWO things now run every minute past the trace: step 0b (the arrivals
+  // sample) and step 0c (segment judging). Both are deliberately kept off the 5-minute
   // signal. The trace never reads or writes vehicle_stops.json and archives
   // under its OWN prefix (archive/trace/, see archive.ts) — never
   // archive/vehicles/. Segment judging reads that same per-minute vehicle
@@ -353,7 +409,7 @@ export async function runMinute(
     step('0-record');
     const vehicles: VehicleLite[] = [];
     // Decode the TripUpdate side of the SAME buffers here too, once per tick.
-    // The per-minute arrivals publish (step 0b) needs it every minute, and a
+    // The per-minute arrivals sample (step 0b) needs it every minute, and a
     // 5-minute boundary's step 8b reuses this exact array — so the feeds are
     // fetched once (above) and each side decoded once, never twice in a tick.
     const trips: TripLite[] = [];
@@ -590,41 +646,38 @@ export async function runMinute(
     }
     step('0-trace');
 
-    // --- Step 0b: publish the per-minute arrivals countdown surface ---
-    // A countdown that can be up to 5 min stale is not a countdown, so
-    // v1/arrivals.json rides THIS 1-minute cron, not the 5-minute pipeline
-    // below. Built from the trip-updates already decoded this tick (`trips`,
-    // step 0), so it costs no extra fetch and no second decode. Self-describing
-    // like trains.json: its own observed_at + provenance + fresh_feeds/
-    // expected_feeds, and a per-row eta_epoch. Fully independent of, and never
-    // gating, the snapshot publish — a failure here is fail-soft and counted in
-    // the health record, exactly like every other publish.
+    // --- Step 0b: the per-minute arrivals sample (and, when the live
+    // publisher is off, the arrivals.json publish) ---
+    // With the live publisher on (the default), v1/arrivals.json is published
+    // every 15 s by live.ts from its own fetch, and this run only archives the
+    // per-minute sample archive/arrivals/ that ETA grading
+    // (training/eta_grade.py) reads: exactly one per minute run, built from
+    // THIS run's decode (`trips`, step 0), so it costs no extra fetch.
     //
-    // Same all-feeds-failed gate as trains, but on the arrivals-side liveness:
-    // with NO trip-update feed decoded (tripUpdateFreshFeeds empty) the object
-    // is left un-rewritten rather than publishing an empty countdown as a real
-    // "no trains due" reading; a PARTIAL read (some groups decoded) publishes
-    // flagged via fresh_feeds/expected_feeds.
+    // With LIVE_PUBLISHER = "off" this run also publishes v1/arrivals.json from
+    // the same record, every minute, as it did before the live publisher. A
+    // countdown up to 5 min stale is not a countdown, so it rides this 1-minute
+    // cron, not the 5-minute pipeline. The write is the same observed_at CAS
+    // the live publisher uses. Failures are fail-soft and counted.
+    //
+    // With NO trip-update feed decoded (tripUpdateFreshFeeds empty) nothing is
+    // published or archived, rather than an empty countdown read as "no trains
+    // due"; a PARTIAL read (some groups decoded) is flagged via
+    // fresh_feeds/expected_feeds.
     await fence('0b-arrivals');
     if (tripUpdateFreshFeeds.length > 0) {
       const arrivalsRecord = buildArrivals(observedAt, trips, tripUpdateFreshFeeds, TRIP_UPDATE_FEED_NAMES);
-
-      try {
-        const published = await publishArrivals(
-          env.MOMENTARILY,
-          arrivalsRecord,
-        );
-        if (!published) {
-          console.warn('arrivals: v1/arrivals.json already holds a newer or concurrent observation; left as it is');
+      if (minuteRunPublishes) {
+        try {
+          const outcome = await publishArrivals(env.MOMENTARILY, arrivalsRecord, 'minute_run');
+          if (outcome !== 'published') {
+            console.warn(`arrivals: v1/arrivals.json not written (${outcome}); left as it is`);
+          }
+        } catch (err) {
+          console.error('arrivals publish failed; leaving v1/arrivals.json unrewritten this tick:', err);
+          failWrite('arrivals_publish');
         }
-      } catch (err) {
-        console.error(
-          'arrivals publish failed; leaving v1/arrivals.json unrewritten this tick:',
-          err,
-        );
-        failWrite('arrivals_publish');
       }
-
       try {
         await archiveArrivalsSample(
           env.MOMENTARILY,
@@ -642,9 +695,7 @@ export async function runMinute(
         failWrite('arrivals_archive');
       }
     } else {
-      console.warn(
-        'arrivals: no trip-update feed decoded this tick, leaving v1/arrivals.json unrewritten',
-      );
+      console.warn('arrivals: no trip-update feed decoded this tick; nothing published or archived');
     }
     step('0b-arrivals');
 
@@ -802,16 +853,16 @@ export async function runMinute(
         + '5-minute pipeline skipped, trace + arrivals only',
       );
       // Archive this tick's write-failure counts before returning: the arrivals
-      // publish above is a fail-soft write on EVERY tick, so its failures must
-      // be recorded even on the 4-of-5 ticks that skip the pipeline below — the
-      // same unconditional health record step 10 writes on a boundary tick.
-      // Otherwise a persistent 1-minute publish failure would be invisible here.
+      // sample above is a fail-soft write on EVERY tick, and the live
+      // publisher's state rides this record, so both must be recorded even on
+      // the 4-of-5 ticks that skip the pipeline below — the same unconditional
+      // health record step 10 writes on a boundary tick.
       // The recorder finishes first (its finally call is then a no-op) so its
       // own write failures land in this record too.
       await fence('10-health');
       await recorder.finish();
       try {
-        await archiveHealth(env.MOMENTARILY, writeFailures, observedAt, recorder.tickId);
+        await archiveRunHealth(recorder.tickId);
       } catch (err) {
         console.error('health archive failed:', err);
       }
@@ -1265,54 +1316,34 @@ export async function runMinute(
       }
       step('6b-publish-snapshot');
 
-      // Aggregated live train positions for the /map overlay, published as
-      // its own object (v1/trains.json) rather than embedded in the
-      // snapshot — see snapshot.ts's file header for the size/consumer
-      // rationale. Built from this tick's already-decoded vehicle-position
-      // fetch (step 0 above, `vehicles`/`vehicleFreshFeeds`), so it costs no
-      // extra request, and published on the same tick as snapshot.json,
-      // right after it. Fully independent of the snapshot publish above: a
-      // failure on either side never blocks or fails the other, and never
-      // fails the tick.
-      //
-      // vehicleFreshFeeds can be a STRICT SUBSET of TRIP_UPDATE_FEED_NAMES —
-      // Promise.allSettled above logs and SKIPS a rejected feed rather than
-      // throwing, so a partial vehicle set never reaches this try/catch as
-      // an exception. Two cases, not one:
-      //   - NO feed decoded (vehicleFreshFeeds empty): skip the publish
-      //     entirely. Calling buildTrains/publishTrains here would write
-      //     {positions: []} — indistinguishable from "zero trains in NYC",
-      //     exactly the fabrication this surface exists to avoid. The
-      //     object is left un-rewritten; a consumer sees the last-good read
-      //     with its own observed_at, never a fabricated empty one.
-      //   - SOME feeds decoded: publish normally, flagged partial via
-      //     fresh_feeds/expected_feeds (see PublishedTrains's doc comment)
-      //     rather than withheld — a partial map is still useful, as long
-      //     as it says so.
-      if (vehicleFreshFeeds.length > 0) {
-        try {
-          await publishTrains(
-            env.MOMENTARILY,
-            buildTrains(
-              observedAt,
-              trainPositions(vehicles),
-              vehicleFreshFeeds,
-              TRIP_UPDATE_FEED_NAMES,
-            ),
-          );
-        } catch (err) {
-          console.error(
-            'trains publish failed; leaving v1/trains.json unrewritten this tick:',
-            err,
-          );
-          failWrite('trains_publish');
+      // --- Step 6c: trains.json, only with the live publisher off ---
+      // With LIVE_PUBLISHER = "off" this boundary tick publishes v1/trains.json
+      // from its already-decoded vehicle fetch (step 0), right after the
+      // snapshot, as it did before the live publisher. Fully independent of the
+      // snapshot publish: a failure on either side never blocks the other. With
+      // NO feed decoded the object is left un-rewritten (an empty `positions`
+      // would claim "zero trains in NYC"); a partial read publishes flagged via
+      // fresh_feeds/expected_feeds. Same observed_at CAS as the live publisher.
+      if (minuteRunPublishes) {
+        if (vehicleFreshFeeds.length > 0) {
+          try {
+            const outcome = await publishTrains(
+              env.MOMENTARILY,
+              buildTrains(observedAt, trainPositions(vehicles), vehicleFreshFeeds, TRIP_UPDATE_FEED_NAMES),
+              'minute_run',
+            );
+            if (outcome !== 'published') {
+              console.warn(`trains: v1/trains.json not written (${outcome}); left as it is`);
+            }
+          } catch (err) {
+            console.error('trains publish failed; leaving v1/trains.json unrewritten this tick:', err);
+            failWrite('trains_publish');
+          }
+        } else {
+          console.warn('trains: no vehicle feed decoded this tick, leaving v1/trains.json unrewritten');
         }
-      } else {
-        console.warn(
-          'trains: no vehicle feed decoded this tick, leaving v1/trains.json unrewritten',
-        );
+        step('6c-publish-trains');
       }
-      step('6c-publish-trains');
 
       await fence('7-grading-writes');
       // --- Step 7: grading streams ---
@@ -1674,7 +1705,7 @@ export async function runMinute(
     await fence('10-health');
     await recorder.finish();
     try {
-      await archiveHealth(env.MOMENTARILY, writeFailures, observedAt, recorder.tickId);
+      await archiveRunHealth(recorder.tickId);
     } catch (err) {
       console.error('health archive failed:', err);
     }
@@ -1694,6 +1725,7 @@ export async function runMinute(
 }
 
 export { MinuteClock } from './watchdog';
+export { LiveClock } from './live';
 
 /**
  * The Cron Trigger's minute: claim it in the watchdog, run it under a lease,
@@ -1737,7 +1769,20 @@ export default {
   },
 
   async scheduled(event: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
-    await runCron(event.scheduledTime, env, ctx);
+    // The control step, first: a Cron Trigger always runs the newly deployed
+    // code and env, so this is the one place LIVE_PUBLISHER moves the shared
+    // writer marker (writer.ts). On a flip it hands the live objects over and
+    // fences them before this minute publishes anything. A failure leaves the
+    // marker as it was; the next minute retries.
+    try {
+      await takeWriter(env.MOMENTARILY, desiredWriter(env), Math.floor(Date.now() / 1000));
+    } catch (err) {
+      console.error('writer: control step failed; the marker is unchanged this minute:', err);
+    }
+    // Then, beside the minute: the live publisher re-arms its alarm, or deletes
+    // it, as the marker says (live.ts). It never throws and gives up after a
+    // few seconds.
+    await Promise.all([ensureLiveClock(env), runCron(event.scheduledTime, env, ctx)]);
   },
 } satisfies ExportedHandler<Env>;
 

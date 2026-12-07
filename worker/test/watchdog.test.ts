@@ -460,7 +460,7 @@ describe('watchdog: a slow cron is never taken over; a stopped one is fenced', (
     expect(await keys(m, 'state/stations.json')).toEqual([]);
   }, 60_000);
 
-  test('the fence is not trusted alone: a cron whose ownership check passes after its minute was marked missed cannot replace a newer run\'s alpha, snapshot, arrivals or platform waits', async () => {
+  test('the fence is not trusted alone: a cron whose ownership check passes after its minute was marked missed cannot replace a newer run\'s alpha, snapshot or platform waits', async () => {
     // The 'renew-lie' fault answers every renewal "held" without extending
     // the lease: the old run believes it owns its minute after the alarm
     // marked it missed, as a run does whose check passed just before the mark.
@@ -485,7 +485,7 @@ describe('watchdog: a slow cron is never taken over; a stopped one is fenced', (
     const r2 = await m.getR2Bucket('MOMENTARILY');
     const alpha = (await r2.head('state/alpha.json'))!;
     expect(alpha.customMetadata).toEqual({ tick: String((slot + 5) * 60 + 19) });
-    const guarded = ['v1/snapshot.json', 'state/last_seen.json', 'v1/arrivals.json', 'state/station_wait.json'];
+    const guarded = ['v1/snapshot.json', 'state/last_seen.json', 'state/station_wait.json'];
     const etags = new Map<string, string>();
     for (const key of guarded) etags.set(key, (await r2.head(key))!.etag);
 
@@ -495,10 +495,9 @@ describe('watchdog: a slow cron is never taken over; a stopped one is fenced', (
     expect(await triggers(m, slot)).toEqual(['cron']);
     expect((await r2.head('state/alpha.json'))!.etag).toBe(alpha.etag);
     for (const key of guarded) expect((await r2.head(key))!.etag, key).toBe(etags.get(key));
-    expect(JSON.parse((await text(m, 'v1/arrivals.json'))!).fresh_feeds).toHaveLength(TRIP_UPDATE_FEEDS.length);
   }, 60_000);
 
-  test('a cron taken over after its renewals failed for 60 s: when it finishes, its older observation does not replace the alarm\'s arrivals or platform waits', async () => {
+  test('a cron taken over after its renewals failed for 60 s: when it finishes, its older observation does not replace the alarm\'s platform waits', async () => {
     // A late wake (the alarm fires 45 s after the minute's deadline) finds
     // the current minute's cron lease expired and runs the minute itself.
     const m = start();
@@ -514,7 +513,7 @@ describe('watchdog: a slow cron is never taken over; a stopped one is fenced', (
     await harness(m, 'alarm');
     expect(await triggers(m, slot)).toEqual(['alarm']);
     const r2 = await m.getR2Bucket('MOMENTARILY');
-    const guarded = ['v1/arrivals.json', 'state/station_wait.json', 'state/alpha.json'];
+    const guarded = ['state/station_wait.json', 'state/alpha.json'];
     const etags = new Map<string, string>();
     for (const key of guarded) etags.set(key, (await r2.head(key))!.etag);
 
@@ -524,7 +523,6 @@ describe('watchdog: a slow cron is never taken over; a stopped one is fenced', (
     await harness(m, 'fail?mode=none');
     expect(await triggers(m, slot)).toEqual(['alarm', 'cron']);
     for (const key of guarded) expect((await r2.head(key))!.etag, key).toBe(etags.get(key));
-    expect(JSON.parse((await text(m, 'v1/arrivals.json'))!).fresh_feeds).toHaveLength(TRIP_UPDATE_FEEDS.length);
   }, 60_000);
 });
 

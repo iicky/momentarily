@@ -87,7 +87,7 @@ function TripView() {
 
   return (
     <div className="wrap">
-      <PageHeader subtitle="Pick two stations and follow one journey — just its segments, each with how it is moving right now." />
+      <PageHeader notice subtitle="Pick two stations and follow one journey — just its segments, each with how it is moving." />
 
       <div className="trip-pickers">
         <ComplexPicker

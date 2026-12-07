@@ -25,8 +25,8 @@ by it, public grading-stream objects only in a collision fallback (below).
 | Key | Producer | Cadence |
 | --- | --- | --- |
 | `v1/snapshot.json` | [`snapshot.ts`](src/snapshot.ts) `publishSnapshot` | every 5-min tick |
-| `v1/trains.json` | [`snapshot.ts`](src/snapshot.ts) `publishTrains` | every 5-min tick |
-| `v1/arrivals.json` | [`snapshot.ts`](src/snapshot.ts) `publishArrivals` | every minute |
+| `v1/trains.json` | [`live.ts`](src/live.ts) → [`snapshot.ts`](src/snapshot.ts) `publishTrains` | every 15 s (live publisher alarm) |
+| `v1/arrivals.json` | [`live.ts`](src/live.ts) → [`snapshot.ts`](src/snapshot.ts) `publishArrivals` | every 15 s (live publisher alarm) |
 | `v1/predictions/<date>/<observed_at>.jsonl` | [`grading.ts`](src/grading.ts) `writePredictions` | every 5-min tick (skipped when no records) |
 | `v1/regime_transitions/<date>/<observed_at>.jsonl` | [`grading.ts`](src/grading.ts) `writeTransitions` | every 5-min tick (only on a regime change) |
 | `v1/movement_transitions/<date>/<ts>-<scope>.jsonl` | [`grading.ts`](src/grading.ts) `writeMovementTransitions` | every 5-min tick at route scope (`ts` = `observed_at`), every minute at segment scope (`ts` = the scheduled minute); only on a movement-regime change |
@@ -88,16 +88,26 @@ descriptive `station_flow`/`segment_flow` surfaces only.
 `deriveArrivals` ([`arrivals.ts`](src/arrivals.ts)) folds the decoded trip-update
 stop times into a per-stop `arrivals` surface, and `buildArrivals`/`publishArrivals`
 ([`snapshot.ts`](src/snapshot.ts), beside `buildTrains`/`publishTrains`) wrap and
-write it. It is published on its own `v1/arrivals.json` object every minute — a
-countdown up to 5 min stale is not a countdown, so it rides the 1-minute cron
-(built from the trip-updates the tick already decodes for the trace, no second
-fetch or decode) rather than the 5-minute snapshot. Self-describing like
-`trains.json`: its own `observed_at`,
-`provenance`, and `fresh_feeds`/`expected_feeds` per-feed liveness, each row an
-absolute `eta_epoch` a consumer recomputes against, with a short
-`Cache-Control: public, max-age=30, s-maxage=30`. `buildSnapshot` can still
-attach the same surface inline when passed, but the cron leaves it off
-`v1/snapshot.json` and publishes the dedicated object instead.
+write it. Both `v1/arrivals.json` and `v1/trains.json` are published every 15 s
+by the live publisher ([`live.ts`](src/live.ts)): one SQLite-backed Durable
+Object, `LiveClock`, whose alarm re-arms itself on a 15 s grid, fetches each
+GTFS-RT feed once per tick and builds both objects from one decode. A tick holds
+a lease in the object, so a slow tick is never overlapped and one that outlives
+its lease writes nothing more (a lease left by a tick that died in a restart
+does not hold up the next wake); each write is an etag CAS that never replaces a
+stored `observed_at` at or after its own. The minute cron re-arms a missing or
+stale alarm. With the live publisher on, the minute run publishes neither
+object; it still archives the per-minute arrivals sample (`archive/arrivals/`)
+from its own decode. Which of the two writes them is the shared marker
+`state/live_writer.json` (see "Turning the live publisher off"), and each object
+names it: `writer` (`live_clock` or `minute_run`) and `writer_epoch`. Both
+objects are self-describing: their own `observed_at`, `provenance`, and
+`fresh_feeds`/`expected_feeds` per-feed liveness; each arrivals row is an
+absolute `eta_epoch` a consumer recomputes against. Both carry
+`Cache-Control: public, max-age=5`. The Worker serves every public read from R2
+with no edge cache, so `s-maxage` has no effect anywhere. `buildSnapshot` can
+still attach the arrivals surface inline when passed, but the cron leaves it off
+`v1/snapshot.json`.
 
 `stations` now carries `lat`/`lon` (nullable, from NYS Open Data 39hk-dx4f
 `gtfs_latitude`/`gtfs_longitude`).
@@ -134,6 +144,7 @@ clobber a concurrent writer; the rest are single-writer-per-tick plain puts.
 | `state/station_wait.json` | [`state.ts`](src/state.ts) `writeStationWait` (folded by [`crowding.ts`](src/crowding.ts)) | every minute |
 | `state/headway.json` | [`state.ts`](src/state.ts) `writeHeadway` (folded by [`headway.ts`](src/headway.ts)) | every minute |
 | `state/stations.json` | [`stations_static.ts`](src/stations_static.ts) `writeStationsCache` | daily |
+| `state/live_writer.json` | [`writer.ts`](src/writer.ts) `takeWriter` (the cron's control step; etag CAS) | only when `LIVE_PUBLISHER` changes |
 
 The remaining `state/` objects — `params.json` and `params/v<trained_at>.json`,
 `prov/v<trained_at>.json`, `segment_params.json`, `segment_dwell.json`,
@@ -260,3 +271,49 @@ tracked by the offline drift job
 predictions stream the Worker writes — a rising rate is the signal that MTA added
 a value that needs a row here. When that happens, add the mapping in both
 `mapping.ts` and `mapping.py`, extend the table above, and ship a release.
+
+## Turning the live publisher off
+
+`wrangler.toml` migration `v2` created the `LiveClock` Durable Object class. A
+Worker rollback cannot cross a Durable Object class lifecycle change, so once
+it is deployed, `wrangler rollback` to a version before it is refused. If the
+15 s publisher misbehaves, deploy forward with it switched off instead:
+
+1. In `wrangler.toml`, set `LIVE_PUBLISHER = "off"` under `[vars]`. Leave the
+   `LiveClock` binding and migration `v2` in place.
+2. Deploy: `bun run deploy`.
+3. Verify, within two minutes:
+   - `curl -s https://feed.momentarily.nyc/v1/arrivals.json | jq '.observed_at, .writer'`
+     shows `"minute_run"` and an `observed_at` that advances once a minute
+     (not every 15 s); `v1/trains.json` names `"minute_run"` and advances on
+     each 5-minute tick.
+   - The newest `archive/health/` record says
+     `"live_objects_writer": "minute_run"`, and its `live` block shows
+     `ticks: 0` from the second record on.
+   - `wrangler tail` shows `writer: live objects handed to minute_run` once,
+     then `live: the minute run holds the writer marker; alarm deleted` at
+     most once, and no `live: tick` lines after it.
+
+To turn it back on, set `"on"` and deploy; the same checks should show
+`live_clock` and `observed_at` advancing every 15 s.
+
+**How the switch takes effect.** `LIVE_PUBLISHER` does not stop anything by
+itself. Cloudflare defers a Durable Object's code update by up to 300 s after a
+deploy, so an active `LiveClock` (and the watchdog `MinuteClock`, which can run
+the minute body) may keep its old code and old `env` for that long. Wrangler
+4.90.1, the version this repo pins, has no setting or flag for an immediate
+Durable Object update. So the decision is a shared marker, `state/live_writer.json`
+([`writer.ts`](src/writer.ts)), and only the cron changes it: a Cron Trigger
+always runs the new code and `env`. Every minute the cron, before anything
+else, compares `LIVE_PUBLISHER` with the marker. On a flip it hands the two
+objects over (an etag CAS that bumps the marker's `epoch`) and rewrites both
+objects for the new writer, then runs the minute and asks `LiveClock` to follow
+the marker: re-arm its alarm (due at once) when it is the writer, delete it
+when it is not. `LiveClock`, of any version, reads the marker before each wake
+and stops when the minute run is named; the minute body, from the cron or the
+watchdog, publishes only when it is named. Every publish checks the marker
+again between a `head` and a put conditional on that head's etag, and the
+handover rewrite moves the etag, so a publish that passed its check just
+before a handover cannot land after it. After a flip either way, the new
+writer takes over in the first cron minute after the deploy, and the old one
+writes nothing once that minute's control step has run.

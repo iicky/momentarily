@@ -239,6 +239,10 @@ export type WriteFailureCounts = Record<string, number>;
  * comment for why an overlapping/retried tick keeps both records rather than
  * overwriting.
  *
+ * `live_objects_writer` names which writer owned v1/arrivals.json and
+ * v1/trains.json for the run: `live_clock` (the live publisher, the default) or
+ * `minute_run` (LIVE_PUBLISHER = "off", the forward-revert path).
+ *
  * `live`, present when the Worker has a live publisher binding, is that
  * object's state since the previous record (live.ts `readLiveHealth`): its
  * wakes, per-object publish outcomes, and the age of each object's last
@@ -251,6 +255,7 @@ export async function archiveHealth(
   writeFailures: WriteFailureCounts,
   observedAt: number,
   runId: string,
+  liveObjectsWriter: LiveObjectsWriter,
   live?: LiveHealth | null,
 ): Promise<void> {
   await putRunObject(
@@ -259,11 +264,15 @@ export async function archiveHealth(
     JSON.stringify({
       observed_at: observedAt,
       write_failures: writeFailures,
+      live_objects_writer: liveObjectsWriter,
       ...(live !== undefined ? { live } : {}),
     }),
     { contentType: 'application/json' },
   );
 }
+
+/** Which writer owns v1/arrivals.json and v1/trains.json. */
+export type LiveObjectsWriter = 'live_clock' | 'minute_run';
 
 export async function archiveEneSnapshot(
   bucket: R2Bucket,

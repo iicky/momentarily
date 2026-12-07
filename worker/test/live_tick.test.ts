@@ -4,11 +4,13 @@
  * it leaves alone. The lease, the alarm and the cron re-arm run in real workerd
  * in live.test.ts.
  *
- * The golden test pins the cutover: test/fixtures/live_golden/ holds the
+ * The golden tests pin both writers: test/fixtures/live_golden/ holds the
  * v1/arrivals.json and v1/trains.json bytes the minute run (index.ts
- * `runMinute`, before the cutover) published for the 2026-10-20 captured
- * minute (test/fixtures/observations/) on a 5-minute boundary whose clock read
- * `OBSERVED_AT`. The tick must write the same bytes from the same feeds.
+ * `runMinute`, before the live publisher) published for the 2026-10-20
+ * captured minute (test/fixtures/observations/) on a 5-minute boundary whose
+ * clock read `OBSERVED_AT`. The tick, and the minute run with
+ * LIVE_PUBLISHER = "off", must write the same bytes from the same feeds, plus
+ * the MTA notice added since.
  */
 
 /// <reference types="node" />
@@ -30,6 +32,8 @@ vi.mock('../src/fetch', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../src/fetch')>();
   return {
     ...actual,
+    // As when the golden objects were captured: every JSON feed answers {}.
+    fetchJson: async () => ({}),
     fetchProtobuf: async (url: string) => {
       fetchState.calls.push(url);
       if (fetchState.failUrls.has(url)) throw new Error(`mock fetch failure: ${url}`);
@@ -39,8 +43,10 @@ vi.mock('../src/fetch', async (importOriginal) => {
 });
 
 import { TRIP_UPDATE_FEEDS, TRIP_UPDATE_FEED_NAMES } from '../src/fetch';
+import worker from '../src/index';
 import { runLiveTick } from '../src/live';
 import { DISCLAIMER } from '../../shared/notice';
+import type { Env } from '../src/index';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 /** The capture's `numbered` header timestamp: the instant the golden run's clock read. */
@@ -72,10 +78,26 @@ function fakeBucket() {
   const store = new Map<string, StoredObject>();
   let seq = 0;
   const bucket = {
+    async get(key: string) {
+      const rec = store.get(key);
+      if (!rec) return null;
+      return {
+        etag: rec.etag,
+        httpEtag: rec.etag,
+        customMetadata: rec.customMetadata ?? {},
+        json: async () => JSON.parse(rec.body) as unknown,
+        text: async () => rec.body,
+        body: rec.body,
+      };
+    },
     async head(key: string) {
       const rec = store.get(key);
       return rec ? { etag: rec.etag, customMetadata: rec.customMetadata ?? {} } : null;
     },
+    async list() {
+      return { objects: [], truncated: false };
+    },
+    async delete() {},
     async put(
       key: string,
       body: string,
@@ -193,5 +215,68 @@ describe('runLiveTick', () => {
 
     expect(result).toMatchObject({ arrivals: 'fenced', trains: 'fenced' });
     expect(store.size).toBe(0);
+  });
+});
+
+describe('the minute run with LIVE_PUBLISHER = "off"', () => {
+  /** Run the minute scheduled at `scheduledAt` with the clock at `at`. */
+  async function minute(env: Env, scheduledAt: number, at: number): Promise<void> {
+    vi.stubGlobal('fetch', vi.fn(async () => {
+      throw new Error('network disabled');
+    }));
+    const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(at * 1000);
+    try {
+      await worker.scheduled(
+        { cron: '* * * * *', scheduledTime: scheduledAt * 1000 } as unknown as ScheduledController,
+        env,
+        { waitUntil: () => {} } as unknown as ExecutionContext,
+      );
+    } finally {
+      nowSpy.mockRestore();
+      vi.unstubAllGlobals();
+    }
+  }
+  const BOUNDARY = Math.floor(OBSERVED_AT / 300) * 300;
+
+  test('a boundary minute publishes the golden bytes of both objects, with the notice', async () => {
+    loadCapture();
+    const { env, store } = fakeBucket();
+
+    await minute({ ...env, LIVE_PUBLISHER: 'off' }, BOUNDARY, OBSERVED_AT);
+
+    expect(store.get('v1/arrivals.json')!.body).toBe(goldenWithNotice('arrivals.json.gz'));
+    expect(store.get('v1/trains.json')!.body).toBe(goldenWithNotice('trains.json.gz'));
+    for (const key of ['v1/arrivals.json', 'v1/trains.json']) {
+      expect(store.get(key)!.customMetadata).toEqual({ observed_at: String(OBSERVED_AT) });
+    }
+  });
+
+  test('arrivals every minute, trains on the 5-minute boundary only, and only when off', async () => {
+    loadCapture();
+    const off = fakeBucket();
+    const on = fakeBucket();
+    for (let m = 0; m < 5; m++) {
+      await minute({ ...off.env, LIVE_PUBLISHER: 'off' }, BOUNDARY + m * 60, OBSERVED_AT + m * 60);
+      await minute({ ...on.env, LIVE_PUBLISHER: 'on' }, BOUNDARY + m * 60, OBSERVED_AT + m * 60);
+      const arrivals = JSON.parse(off.store.get('v1/arrivals.json')!.body) as { observed_at: number };
+      const trains = JSON.parse(off.store.get('v1/trains.json')!.body) as { observed_at: number };
+      expect(arrivals.observed_at).toBe(OBSERVED_AT + m * 60);
+      expect(trains.observed_at).toBe(OBSERVED_AT);
+    }
+    expect(on.store.has('v1/arrivals.json')).toBe(false);
+    expect(on.store.has('v1/trains.json')).toBe(false);
+  });
+
+  test('a total outage leaves both last-good objects as they are', async () => {
+    for (const [, url] of TRIP_UPDATE_FEEDS) fetchState.failUrls.add(url);
+    const { env, store } = fakeBucket();
+    const prior = { body: '{"observed_at":1}', etag: 'prior' };
+    store.set('v1/arrivals.json', { ...prior });
+    store.set('v1/trains.json', { ...prior });
+
+    await minute({ ...env, LIVE_PUBLISHER: 'off' }, BOUNDARY, OBSERVED_AT);
+
+    expect(store.get('v1/arrivals.json')).toEqual(prior);
+    expect(store.get('v1/trains.json')).toEqual(prior);
   });
 });

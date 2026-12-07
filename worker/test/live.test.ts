@@ -12,13 +12,15 @@
 
 /// <reference types="node" />
 
-import { readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { gunzipSync } from 'node:zlib';
 
 import { build } from 'esbuild';
 import { Miniflare } from 'miniflare';
+import type { MiniflareOptions } from 'miniflare';
 import { afterEach, beforeAll, describe, expect, test } from 'vitest';
 
 import { FEEDS, TRIP_UPDATE_FEEDS } from '../src/fetch';
@@ -95,18 +97,31 @@ afterEach(async () => {
 /** A grid instant an hour ahead of the real clock. */
 const BASE = (Math.floor(Date.now() / TICK_MS) + 240) * TICK_MS;
 
-async function start(): Promise<Miniflare> {
-  mf = new Miniflare({
+/** Miniflare options for the harness: `vars` are the Worker's [vars]; `persist`, a directory, keeps storage across `setOptions`. */
+function options(vars: Record<string, string>, persist?: string): MiniflareOptions {
+  return {
     modules: true,
     script,
     // The newest date this Miniflare's workerd knows; production is 2026-05-13.
     compatibilityDate: '2024-12-30',
     durableObjects: { LIVE_CLOCK: { className: 'HarnessLiveClock', useSQLite: true } },
     r2Buckets: ['MOMENTARILY'],
+    bindings: vars,
     outboundService: answerUpstream,
-  });
+    ...(persist !== undefined ? { durableObjectsPersist: persist, r2Persist: persist } : {}),
+  };
+}
+
+async function start(vars: Record<string, string> = {}, persist?: string): Promise<Miniflare> {
+  mf = new Miniflare(options(vars, persist));
   await harness(mf, `offset?ms=${BASE + 4_000 - Date.now()}`);
   return mf;
+}
+
+/** Deploy the same code with other [vars]: workerd restarts, persisted storage stays. */
+async function redeploy(m: Miniflare, vars: Record<string, string>, persist: string): Promise<void> {
+  await m.setOptions(options(vars, persist));
+  await harness(m, `offset?ms=${BASE + 4_000 - Date.now()}`);
 }
 
 async function harness<T = Record<string, unknown>>(m: Miniflare, path: string): Promise<T> {
@@ -180,30 +195,30 @@ describe('LiveClock', () => {
     }
   });
 
-  test('the cron restores a missing or stale alarm and leaves a live one alone', async () => {
+  test('the cron restores a missing or stale alarm, due at once, and leaves a live one alone', async () => {
     const m = await start();
     const worker = await m.getWorker();
     const cron = async (): Promise<void> => {
       await worker.scheduled({ scheduledTime: new Date(), cron: '* * * * *' });
     };
-    /** The cron's re-arm runs in waitUntil; wait for it to land. */
-    const alarmBecomes = async (want: number): Promise<void> => {
-      for (let i = 0; i < 50 && (await state(m)).alarm !== want; i++) await sleep(100);
-      expect((await state(m)).alarm).toBe(want);
+    /** The cron awaits its re-arm call, so the alarm has landed when it returns. */
+    const expectDueNow = async (): Promise<void> => {
+      const after = await state(m);
+      expect(after.alarm).toBeGreaterThanOrEqual(BASE + 4_000);
+      expect(after.alarm).toBeLessThanOrEqual(after.now);
     };
 
     await harness(m, 'delete-alarm');
     await cron();
-    await alarmBecomes(BASE + TICK_MS);
+    await expectDueNow();
 
     await harness(m, `set-alarm?at=${BASE - 60_000}`); // a minute overdue
     await cron();
-    await alarmBecomes(BASE + TICK_MS);
+    await expectDueNow();
 
     const live = BASE + 11_000; // due in 7 s: left as it is
     await harness(m, `set-alarm?at=${live}`);
     await cron();
-    await sleep(500);
     expect((await state(m)).alarm).toBe(live);
   }, 60_000);
 
@@ -283,5 +298,104 @@ describe('LiveClock', () => {
     const second = await cronLive(minute + 1);
     expect(second).toMatchObject({ ticks: 0, skipped: 0, errors: 0, arrivals: none, trains: none });
     expect(second.arrivals_age_s).toEqual(expect.any(Number));
+  }, 60_000);
+});
+
+describe('LIVE_PUBLISHER: the forward-revert switch', () => {
+  const OFF = { LIVE_PUBLISHER: 'off' };
+  const ON = { LIVE_PUBLISHER: 'on' };
+  /** A 5-minute boundary's cron instant near the real clock, and a minute off it. */
+  const BOUNDARY_MS = Math.floor(Date.now() / 300_000) * 300_000 + 19_000;
+  const OFF_BOUNDARY_MS = BOUNDARY_MS + 60_000;
+
+  let dir: string | null = null;
+  afterEach(() => {
+    if (dir !== null) rmSync(dir, { recursive: true, force: true });
+    dir = null;
+  });
+  const persistDir = (): string => {
+    dir = mkdtempSync(join(tmpdir(), 'live-switch-'));
+    return dir;
+  };
+
+  /** Run the cron for `scheduledMs` and return its health record's writer. */
+  async function cron(m: Miniflare, scheduledMs: number): Promise<string> {
+    await (await m.getWorker()).scheduled({ scheduledTime: new Date(scheduledMs), cron: '* * * * *' });
+    const r2 = await m.getR2Bucket('MOMENTARILY');
+    const listed = await r2.list({ prefix: 'archive/health/' });
+    const key = listed.objects.map((o) => o.key).find((k) => k.includes(`/${scheduledMs / 1000}-`));
+    expect(key, `health record of ${scheduledMs}`).toBeDefined();
+    return (JSON.parse(await (await r2.get(key!))!.text()) as { live_objects_writer: string }).live_objects_writer;
+  }
+
+  /** Whether each live object changed since `before`. */
+  async function rewritten(m: Miniflare, before: Record<string, Published | null>): Promise<Record<string, boolean>> {
+    const after = await published(m);
+    return Object.fromEntries(LIVE_KEYS.map((key) => [key, after[key]?.etag !== before[key]?.etag]));
+  }
+
+  test('off: the minute run writes both objects on their old cadence; the live publisher writes nothing, clears its alarm, and the cron does not re-arm it', async () => {
+    const m = await start(OFF);
+    await harness(m, `set-alarm?at=${BASE + 11_000}`);
+    await harness(m, 'alarm');
+    expect((await state(m)).alarm).toBeNull();
+    expect(upstream.gtfsrtRequests).toBe(0);
+    expect(await published(m)).toEqual({ 'v1/arrivals.json': null, 'v1/trains.json': null });
+
+    expect(await cron(m, BOUNDARY_MS)).toBe('minute_run');
+    expect((await state(m)).alarm).toBeNull();
+    const boundary = await published(m);
+    for (const key of LIVE_KEYS) expect(boundary[key], key).toMatchObject({ cacheControl: 'public, max-age=5' });
+
+    await sleep(1_100); // observed_at has 1 s resolution
+    expect(await cron(m, OFF_BOUNDARY_MS)).toBe('minute_run');
+    // Arrivals every minute, trains on the 5-minute boundary only.
+    expect(await rewritten(m, boundary)).toEqual({ 'v1/arrivals.json': true, 'v1/trains.json': false });
+    expect((await state(m)).alarm).toBeNull();
+  }, 60_000);
+
+  test('on: the minute run writes neither object and says the live publisher is the writer', async () => {
+    const m = await start(ON);
+    expect(await cron(m, BOUNDARY_MS)).toBe('live_clock');
+    expect(await published(m)).toEqual({ 'v1/arrivals.json': null, 'v1/trains.json': null });
+  }, 60_000);
+
+  test('flipped off: the next wake writes nothing and stops, and the first minute run after the deploy writes both', async () => {
+    const persist = persistDir();
+    const m = await start(ON, persist);
+    await harness(m, 'alarm');
+    const before = await published(m);
+    for (const key of LIVE_KEYS) expect(before[key], key).not.toBeNull();
+    expect((await state(m)).alarm).not.toBeNull();
+
+    await redeploy(m, OFF, persist);
+    const requests = upstream.gtfsrtRequests;
+    await harness(m, 'alarm'); // the stored alarm fires once more, on the new code
+    expect(upstream.gtfsrtRequests).toBe(requests);
+    expect(await rewritten(m, before)).toEqual({ 'v1/arrivals.json': false, 'v1/trains.json': false });
+    expect((await state(m)).alarm).toBeNull();
+
+    await sleep(1_100);
+    expect(await cron(m, BOUNDARY_MS)).toBe('minute_run');
+    expect(await rewritten(m, before)).toEqual({ 'v1/arrivals.json': true, 'v1/trains.json': true });
+  }, 60_000);
+
+  test('flipped on: the first minute run after the deploy writes neither object and arms an alarm due at once, whose wake writes both', async () => {
+    const persist = persistDir();
+    const m = await start(OFF, persist);
+    expect(await cron(m, BOUNDARY_MS)).toBe('minute_run');
+    const before = await published(m);
+    for (const key of LIVE_KEYS) expect(before[key], key).not.toBeNull();
+
+    await redeploy(m, ON, persist);
+    expect(await cron(m, OFF_BOUNDARY_MS)).toBe('live_clock');
+    expect(await rewritten(m, before)).toEqual({ 'v1/arrivals.json': false, 'v1/trains.json': false });
+    const armed = await state(m);
+    expect(armed.alarm).not.toBeNull();
+    expect(armed.alarm).toBeLessThanOrEqual(armed.now);
+
+    await sleep(1_100);
+    await harness(m, 'alarm');
+    expect(await rewritten(m, before)).toEqual({ 'v1/arrivals.json': true, 'v1/trains.json': true });
   }, 60_000);
 });

@@ -12023,3 +12023,26 @@ status board ... minute to minute" and "where each train is right now" on
 /about, the station page's "Live status" heading, the trip page's "how it is
 moving right now", the commutes empty-state "with live status", and the trip
 verdict tag "Best right now" (now "Best route").
+
+## 2026-12-07 live-publisher-forward-revert
+
+origin: agent
+
+The 15 s live publisher added migration `v2` (new Durable Object class
+`LiveClock`). Cloudflare's rollback rule
+(https://developers.cloudflare.com/workers/configuration/versions-and-deployments/rollbacks/,
+"Bindings"): "rollbacks will not be allowed if: A Durable Object class
+lifecycle change (via `exports` or the legacy `migrations` array) has occurred
+between the version in the active deployment and the version selected to roll
+back to." So after this deploy we cannot roll back to a Worker without
+`LiveClock`; the only way back is forward.
+
+The forward path is one plain `[vars]` value, `LIVE_PUBLISHER` (default
+`"on"`). `"off"`: the cron stops re-arming `LiveClock`, its next wake deletes
+its alarm and publishes nothing, and the minute run publishes
+`v1/arrivals.json` every minute and `v1/trains.json` on each 5-minute tick as
+before, with the same `observed_at` CAS. The class and migration stay. Each
+health record names the active writer (`live_objects_writer`). A re-armed
+alarm now fires at once instead of on the next 15 s grid instant, so switching
+back on leaves at most one cron interval without a live write. Procedure in
+worker/README.md, "Turning the live publisher off".

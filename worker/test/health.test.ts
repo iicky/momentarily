@@ -156,6 +156,7 @@ describe('scheduled: write-failure counter (archive/health/)', () => {
     expect(jsonAt(store, healthKey(BOUNDARY_AT))).toEqual({
       observed_at: BOUNDARY_AT,
       write_failures: {},
+      live_objects_writer: 'live_clock',
     });
   });
 
@@ -181,6 +182,7 @@ describe('scheduled: write-failure counter (archive/health/)', () => {
     expect(jsonAt(store, healthKey(BOUNDARY_AT))).toEqual({
       observed_at: BOUNDARY_AT,
       write_failures: { predictions_write: 1 },
+      live_objects_writer: 'live_clock',
     });
   });
 
@@ -197,10 +199,12 @@ describe('scheduled: write-failure counter (archive/health/)', () => {
     expect(jsonAt(store, healthKey(BOUNDARY_AT))).toEqual({
       observed_at: BOUNDARY_AT,
       write_failures: { predictions_write: 1 },
+      live_objects_writer: 'live_clock',
     });
     expect(jsonAt(store, healthKey(NEXT_BOUNDARY_AT))).toEqual({
       observed_at: NEXT_BOUNDARY_AT,
       write_failures: { predictions_write: 1 },
+      live_objects_writer: 'live_clock',
     });
     // The rest of the pipeline kept publishing fresh data both ticks — this
     // is precisely the "feed stays fresh while training inputs quietly stop
@@ -221,6 +225,7 @@ describe('scheduled: write-failure counter (archive/health/)', () => {
     expect(jsonAt(store, healthKey(BOUNDARY_AT))).toEqual({
       observed_at: BOUNDARY_AT,
       write_failures: { alerts_liveness: 1 },
+      live_objects_writer: 'live_clock',
     });
     // Predictions, on an unrelated prefix, still wrote fine.
     expect(keysWithPrefix(store, 'v1/predictions/').length).toBeGreaterThan(0);
@@ -274,6 +279,7 @@ describe('scheduled: write-failure counter (archive/health/)', () => {
     expect(jsonAt(store, healthKey(NON_BOUNDARY_AT))).toEqual({
       observed_at: NON_BOUNDARY_AT,
       write_failures: { arrivals_archive: 1 },
+      live_objects_writer: 'live_clock',
     });
   });
 });
@@ -325,6 +331,7 @@ describe('scheduled: the live publisher\'s state in the health record', () => {
     expect(jsonAt(store, healthKey(at))).toEqual({
       observed_at: at,
       write_failures: { arrivals_publish: 2, trains_publish: 1 },
+      live_objects_writer: 'live_clock',
       live: {
         ticks: 4,
         skipped: 1,
@@ -366,6 +373,7 @@ describe('scheduled: the live publisher\'s state in the health record', () => {
     expect(jsonAt(store, healthKey(NON_BOUNDARY_AT))).toEqual({
       observed_at: NON_BOUNDARY_AT,
       write_failures: {},
+      live_objects_writer: 'live_clock',
       live: null,
     });
   });

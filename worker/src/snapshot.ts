@@ -799,6 +799,9 @@ export function buildSnapshot(args: {
   fullInferences?: Map<string, Inference>;
 }): Snapshot {
   const route_status: Record<string, RouteStatusOut> = {};
+  // Each route's severe-only grade (resolveAlertCondition), kept for the system
+  // rollup's most-degraded ranking; never published per route.
+  const severeConditions = new Map<string, string>();
 
   // Use movement state only while it's reasonably fresh; a long vehicle-feed
   // gap shouldn't pin a stale condition on the public surface.
@@ -929,6 +932,7 @@ export function buildSnapshot(args: {
       schedule.isNotScheduled,
       alertsUsable,
     );
+    severeConditions.set(routeId, severe_condition);
     const condition_entered_at =
       condition_source === "alerts" ? (roll?.condition_entered_at ?? null) : null;
     // The recovery climatology serves a route whose SEVERE-ONLY grade is
@@ -994,6 +998,7 @@ export function buildSnapshot(args: {
 
   const system = buildSystemStatus(
     route_status,
+    severeConditions,
     args.routeSnapshots,
     args.stationStatuses ?? {},
   );
@@ -1054,46 +1059,56 @@ export function buildSnapshot(args: {
   };
 }
 
+// How bad a published disruption is, coarsest first: a suspension (3) beats a
+// route whose severe-only grade is disrupted — Severe Delays (2) — which beats a
+// route disrupted only by a plain delay alert (1). Routes not reading
+// disrupted/suspended are 0. MTA sort_order is NOT a severity scale (Delays 26,
+// Stops Skipped 29, Severe Delays 30, Reroute 32, Part Suspended 34), so it only
+// breaks ties within a tier.
+function disruptionTier(condition: string, severeCondition: string | undefined): number {
+  if (condition === "suspended") return 3;
+  if (condition !== "disrupted") return 0;
+  return severeCondition === "disrupted" || severeCondition === "suspended" ? 2 : 1;
+}
 
 function buildSystemStatus(
   routeStatuses: Record<string, RouteStatusOut>,
+  severeConditions: ReadonlyMap<string, string>,
   routeSnapshots: Map<string, RouteSnapshot>,
   stationStatuses: Record<string, StationStatus>,
 ): SystemStatus {
   const routes_with_alerts: string[] = [];
   let alert_count = 0;
   let severity_max = 0;
+  let lines_disrupted_count = 0;
+  let most_degraded_line: string | null = null;
+  let mostDegradedTier = 0;
+  let mostDegradedSort = -1;
+  let most_recovered_line: string | null = null;
+  let mostRecoveredEnteredAt = -1;
   for (const [routeId, rs] of Object.entries(routeStatuses)) {
     if (rs.alerts.length > 0) {
       routes_with_alerts.push(routeId);
       alert_count += rs.alerts.length;
     }
-    // severity_max is the alert severity of the worst movement-confirmed
-    // disruption — alerts explain a disruption's severity but never assert one, so
-    // a route reading normal/unknown/not_scheduled folds no alert severity in.
-    if (rs.condition !== "disrupted" && rs.condition !== "suspended") continue;
-    const snap = routeSnapshots.get(routeId);
-    if (snap && snap.severity_max > severity_max)
-      severity_max = snap.severity_max;
-  }
-  routes_with_alerts.sort();
-
-  let lines_disrupted_count = 0;
-  let most_degraded_line: string | null = null;
-  let mostDegradedScore = -1;
-  let most_recovered_line: string | null = null;
-  let mostRecoveredEnteredAt = -1;
-  for (const [routeId, rs] of Object.entries(routeStatuses)) {
     // Count what's published: `condition` is the alert-graded current state.
-    // Rank most-degraded by alert severity (routeSnapshot), most-recovered by
-    // how recently the badge entered normal (condition_entered_at).
-    const disrupted =
-      rs.condition === "disrupted" || rs.condition === "suspended";
-    if (disrupted) {
+    // Rank most-degraded by disruption tier, then by the route's highest MTA
+    // sort_order within a tier; most-recovered by how recently the badge
+    // entered normal (condition_entered_at).
+    const tier = disruptionTier(rs.condition, severeConditions.get(routeId));
+    if (tier > 0) {
       lines_disrupted_count += 1;
-      const score = routeSnapshots.get(routeId)?.severity_max ?? 0;
-      if (score > mostDegradedScore) {
-        mostDegradedScore = score;
+      const sort = routeSnapshots.get(routeId)?.severity_max ?? 0;
+      // severity_max stays the raw MTA max over routes reading
+      // disrupted/suspended: a route reading normal/unknown/not_scheduled folds
+      // no alert sort_order in, even with alerts active.
+      if (sort > severity_max) severity_max = sort;
+      if (
+        tier > mostDegradedTier ||
+        (tier === mostDegradedTier && sort > mostDegradedSort)
+      ) {
+        mostDegradedTier = tier;
+        mostDegradedSort = sort;
         most_degraded_line = routeId;
       }
     } else if (
@@ -1105,6 +1120,7 @@ function buildSystemStatus(
       most_recovered_line = routeId;
     }
   }
+  routes_with_alerts.sort();
 
   return {
     by_mode: {

@@ -18,6 +18,10 @@
         --network <layer-1 dir> --out <dir> --service-date YYYY-MM-DD \\
         [--lineage raw|legacy] [--build-id ID] [--partial] [--overwrite] \\
         [--report PATH]
+    python -m momentarily.model.events headways --root <events store> \\
+        --network <layer-1 dir> --out <dir> --service-date YYYY-MM-DD \\
+        [--lineage raw|legacy] [--build-id ID] [--partial] [--overwrite] \\
+        [--report PATH]
 
 ``match-index``: ``--network`` is a layer-1 output directory (``index.json``,
 ``<build_id>.json.gz``, and by default ``day_feed_map.json``). The build of
@@ -59,6 +63,17 @@ reads them). The report counts events per feed, flags and attributions,
 known "next"-family departures per feed, and the bound widths per family.
 Exit status as ``trip-match``; under ``--partial`` missing coverage inputs
 are listed (``coverage_left_out``) and their seconds count as uncovered.
+
+``headways``: the service day's pattern-scope service Headways and its
+OpenState clocks at the next day's build-window start
+(``headways.build_headways``), from the stored StopEvent and TripMatch files
+of the day and the day before and the coverage files of the window's UTC
+days, all under ``--root``, with schedules from match indexes built in
+memory from ``--network``. Exit status 1 means a missing or inconsistent
+input (the day's own files are always required; the day before's and the
+coverage files are listed as ``inputs_left_out`` under ``--partial``) or a
+conflicting stored file; 2 a bad date or a lineage that does not hold the
+window.
 """
 
 from __future__ import annotations
@@ -79,6 +94,7 @@ from momentarily.model.events.coverage import (
     build_coverage,
     coverage_window,
 )
+from momentarily.model.events.headways import build_headways
 from momentarily.model.events.match_build import (
     TZ,
     Indexes,
@@ -335,6 +351,64 @@ def _cmd_matching(args: argparse.Namespace) -> int:
     return status
 
 
+def _cmd_headways(args: argparse.Namespace) -> int:
+    try:
+        check_day(args.period)
+    except ValueError as err:
+        print(err, file=sys.stderr)
+        return 2
+    start, end = service_day_window(args.period, TZ)
+    lineages: list[Lineage] = (
+        [cast(Lineage, args.lineage)] if args.lineage else ["legacy", "raw"]
+    )
+    held: list[Lineage] = [
+        lin
+        for lin in lineages
+        if lineage_window(lin, start, end)[0] < lineage_window(lin, start, end)[1]
+    ]
+    if not held:
+        print(
+            f"{args.period}: no {args.lineage} lineage in the window", file=sys.stderr
+        )
+        return 2
+    try:
+        indexes = Indexes(args.network, args.build_id)
+    except MatchIndexBuildError as err:
+        print(err, file=sys.stderr)
+        return 1
+    code = code_provenance()
+    reports = [
+        build_headways(
+            LocalStorage(args.root),
+            LocalStorage(args.out),
+            indexes,
+            args.period,
+            lineage,
+            code["code_sha"],
+            code["dirty"],
+            overwrite=args.overwrite,
+            partial=args.partial,
+        )
+        for lineage in held
+    ]
+    docs = [{**asdict(r), "failed": r.failed} for r in reports]
+    text = json.dumps({"period": args.period, "reports": docs}, indent=2) + "\n"
+    sys.stdout.write(text)
+    if args.report is not None:
+        args.report.write_text(text)
+    status = 0
+    for r in reports:
+        if r.failed:
+            print(
+                f"{r.key}: {len(r.missing_inputs)} missing and "
+                f"{len(r.inconsistent_inputs)} inconsistent inputs, "
+                f"{len(r.conflicts)} conflicting files",
+                file=sys.stderr,
+            )
+            status = 1
+    return status
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m momentarily.model.events")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -370,6 +444,19 @@ def main(argv: list[str] | None = None) -> int:
         p.add_argument("--overwrite", action="store_true")
         p.add_argument("--report", type=Path, help="also write the JSON report here")
         p.set_defaults(func=_cmd_matching, record=name)
+    hw = sub.add_parser(
+        "headways", help="build a service day's Headway and OpenState files"
+    )
+    hw.add_argument("--root", type=Path, required=True)
+    hw.add_argument("--network", type=Path, required=True)
+    hw.add_argument("--out", type=Path, required=True)
+    hw.add_argument("--service-date", required=True, dest="period")
+    hw.add_argument("--lineage", choices=("raw", "legacy"))
+    hw.add_argument("--build-id")
+    hw.add_argument("--partial", action="store_true")
+    hw.add_argument("--overwrite", action="store_true")
+    hw.add_argument("--report", type=Path, help="also write the JSON report here")
+    hw.set_defaults(func=_cmd_headways)
     args = parser.parse_args(argv)
     return int(args.func(args))
 

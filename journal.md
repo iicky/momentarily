@@ -11828,3 +11828,89 @@ findings were not obvious:
 Arrival containment against `archive/traversals` is 98.47% on 08-12 and
 98.76% on 09-15 (96.57% and 97.62% without widening). Pattern fields agree
 with TripMatch for all 1,073,780 events on eight days.
+
+## 2026-11-29 events-headways
+
+origin: agent
+
+Pattern-scope service headways and open gaps are built. Three findings were
+not obvious:
+
+- A "next"-family passing is timed by its departure, so a pattern's last
+  stop never has one: the train ends its trip there. Its clock read
+  `scheduled_no_observation` all day. That stop now schedules no passing.
+  On 2026-11-01 the whole-day episodes with good coverage fell from 204 to
+  161.
+- Most "next"-family origins are never observed. Of the patterns with 10 or
+  more trips, 22 of 45 numbered and L first stops have any headway on 10-22
+  and 11 of 28 on 11-01. The 1 train has no event at 101S on either day; its
+  runs first appear at 103S or 104S. "Last"-family origins are observed (69
+  of 69, 49 of 50). The clocks there stay `scheduled_no_observation`.
+- The "next" series runs long against the schedule. Per (pattern, stop,
+  time band), observed over scheduled medians are 1.07, 1.17 and 1.10 on
+  10-22, 10-24 and 11-01, against 1.03, 1.00 and 1.01 for "last". 9.2% and
+  11.0% of "next" headways are 1.75 to 2.25 times the scheduled gap,
+  against 6.6% and 4.3% of "last" ones. A train never seen stopped (13-15%
+  of interior blocks, Gate B) closes no service gap. This cause is an
+  inference.
+
+## 2026-11-30 events-headways-review
+
+origin: agent, after an independent review
+
+Corrections to the 2026-11-29 events-headways entry:
+
+- Neither terminal of a "next" pattern keeps a clock any more. At the first
+  stop the trains are mostly not in the feed yet: on 10-22, 202 of 234 1-S
+  runs first appear at 103S. On 2026-11-01 the whole-day
+  `scheduled_no_observation` episodes with good coverage fell from 204 to
+  128.
+- A D + 1 train can pass a stop ahead of a late D train. Without D + 1's
+  passings, 52 headways on 10-22 took an earlier leader, and 44 of them were
+  30 minutes or more off (709S: 19,360 s against 396 s).
+- The cause of the long "next" series is now traced, not inferred. On 10-22,
+  43.9% of the near-double "next" headways contain a train of the pattern
+  that was named as the next stop and then passed it without a STOPPED_AT:
+  a dwell shorter than the 60 s poll. About 4.6% of all "next" headways are
+  doubled this way.
+- The tail is affected too. On 10-22, 3,349 closed "next" headways (4.5%)
+  are 3 or more times the schedule, and 79.5% of them are artifacts of the
+  evidence rule. Same-pattern trains were at or through the stop but never
+  entered the series: 68.0% were named and then passed, 10.5% passed
+  unnamed. For "last" the artifact share is 26.1% of 2,433. Open "next"
+  clocks that cross 3 times the schedule were already false when they
+  crossed in 74.3% of 2,714 crossings ("last" 19.2%). Against the cell
+  median instead of the schedule, the artifact share of headways 3 or more
+  times the median is 77.9%; at 8 times it is still 35%. No threshold makes
+  the "next" service series safe for a gap detector on its own. Layer 5
+  needs passage evidence as a hold signal, never as a service-gap reset.
+- `uncovered_s > 0` marks 118,838 of 369,888 headways on 10-22, mostly
+  from the 70–120 s `late` stretches. With 120 s or more it is 85,052.
+
+## 2026-11-30 events-headways-tail-bounds
+
+origin: agent, after an independent review
+
+Correction to the 2026-11-30 events-headways-review entry. The 79.5% (3x the
+schedule) and 77.9% (3x the cell median) artifact shares are upper bounds.
+The trace proves that observations are missing, not that the dropped trains
+stopped: a train running express through the stop looks the same. The rule
+that counts 1-5 dropped trains as artifacts and 6 or more as a bypass is an
+untested assumption. Validation is under way: run time across the stop
+against trains seen stopped there, and trip updates that drop or skip the
+stop.
+
+## 2026-11-30 events-headways-tail-validation
+
+origin: agent, after an independent review
+
+Validation of the tail bounds on 10-22 (next family). Most dropped trains did
+stop. Of 2,466 named-then-past trains in spans 3 or more times the normal,
+run time across the stop says 76.4% stopped and 7.0% skipped. Trains seen
+stopped give a similar false skip rate (8.8%). Their trip updates list the
+stop through the pass for 99.7% of them. About 10% of 590 unnamed passages
+are real skips. The artifact share at 3 or more times the normal is 58% to
+73% (at 5 times, 47% to 61%), not 77.9%. The six-train bypass rule is wrong.
+19 of the 34 spans with 6 or more dropped trains are real bypasses, all with
+31 or more trains. The other 15 are stopping trains. Bypass needs trip-update
+removal or SKIPPED, not a train count.

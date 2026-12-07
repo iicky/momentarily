@@ -34,6 +34,9 @@ and a consumer needs to tell "zero trains on that line" from "that line's
 feed didn't decode this tick" apart. When every feed fails, the object is
 left un-rewritten rather than published as a false empty read.
 
+Republished every 15 s, from the same fetch as the arrivals below, with
+`Cache-Control: public, max-age=5`.
+
 ## Arrivals URL
 
 Per-stop upcoming-train countdowns, keyed by GTFS stop id incl. direction
@@ -44,9 +47,11 @@ clock, because a countdown up to five minutes stale is not a countdown:
 https://feed.momentarily.nyc/v1/arrivals.json
 ```
 
-Written every minute (the snapshot is every five), with a short
-`Cache-Control: public, max-age=30, s-maxage=30` so an edge holds it ~30s at
-most. Each row carries an absolute `eta_epoch`, and a consumer recomputes
+Written every 15 s (the snapshot is every five minutes), with
+`Cache-Control: public, max-age=5`, so a browser holds it 5 s at most. There is
+no edge cache in front of the feed: the Worker serves every read from R2, so
+`max-age` is the only cache that applies. Each row carries an absolute
+`eta_epoch`, and a consumer recomputes
 `seconds_away` against its own clock rather than trusting the publish-time
 value. `fresh_feeds`/`expected_feeds` say whether the read is complete — a NYCT
 line-group feed can fail or fail to decode independently of the others, so

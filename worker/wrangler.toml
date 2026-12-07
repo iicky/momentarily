@@ -26,6 +26,18 @@ class_name = "MinuteClock"
 tag = "v1"
 new_sqlite_classes = ["MinuteClock"]
 
+# Live publisher (src/live.ts): one SQLite-backed Durable Object whose alarm
+# re-arms itself every 15 s and republishes v1/arrivals.json and v1/trains.json
+# from one fetch of each GTFS-RT feed. The minute cron above re-arms the alarm
+# if it is missing or stale.
+[[durable_objects.bindings]]
+name = "LIVE_CLOCK"
+class_name = "LiveClock"
+
+[[migrations]]
+tag = "v2"
+new_sqlite_classes = ["LiveClock"]
+
 # feed.momentarily.nyc is served BY the Worker, not bound directly to R2.
 # The Worker's fetch handler gates reads to the v1/ prefix; state/ and archive/
 # stay private. Provisioning this requires the R2 bucket's direct custom-domain

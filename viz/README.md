@@ -58,7 +58,8 @@ than by the feed:
   seconds, so equal intervals would collapse three quarters of the network into
   one bin) and the legend prints the real boundaries.
 - **Trains** — per **stop**, from `v1/trains.json`, fetched separately from the
-  snapshot and only while this overlay is selected. Filled disc = standing at
+  snapshot and only while this overlay is selected, every 15 s (the Worker
+  republishes it on that cadence). Filled disc = standing at
   the platform, ring = that plus the trains heading there, both by area. Nothing
   is drawn between stations: the feed names a stop, and which segment a moving
   train occupies is ambiguous at a branch.

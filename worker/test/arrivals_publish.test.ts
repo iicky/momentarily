@@ -1,13 +1,12 @@
 /**
  * arrivals.json: the published sibling artifact to snapshot.json — the per-stop
  * upcoming-arrivals countdown, at its own URL rather than a Snapshot field and
- * on the 1-minute cron rather than the 5-minute pipeline (see arrivals.ts's
- * PublishedArrivals doc comment). This file covers buildArrivals/publishArrivals
- * in isolation, plus that the built per-stop map validates against the committed
- * contract schema. The fail-soft publish gate (all-feeds-failed vs. partial) and
- * the "publishes every minute, both objects on a boundary" cadence are covered
- * end-to-end through the real scheduled() handler in index.test.ts, where the
- * decision to call publishArrivals at all is made.
+ * on the live publisher's 15 s tick rather than the 5-minute pipeline (see
+ * snapshot.ts's PublishedArrivals doc comment). This file covers
+ * buildArrivals/publishArrivals in isolation, plus that the built per-stop map
+ * validates against the committed contract schema. The fail-soft publish gate
+ * (all-feeds-failed vs. partial) and the 15 s cadence are covered in
+ * live.test.ts, where the decision to call publishArrivals at all is made.
  */
 
 import Ajv2020 from 'ajv/dist/2020';
@@ -94,7 +93,7 @@ describe('buildArrivals', () => {
 });
 
 describe('publishArrivals', () => {
-  test('writes to v1/arrivals.json with a short per-minute cache-control, not the 5-minute artifacts\' policy', async () => {
+  test('writes to v1/arrivals.json with the live objects\' 5 s browser cache, not the snapshot\'s policy', async () => {
     const { bucket, store } = fakeBucket();
     const arr = buildArrivals(NOW, SAMPLE_TRIPS, ['nqrw'], ['nqrw']);
     await publishArrivals(bucket, arr);
@@ -103,8 +102,8 @@ describe('publishArrivals', () => {
     expect(rec).toBeDefined();
     expect(JSON.parse(rec!.body)).toEqual(arr);
     expect(rec!.httpMetadata?.contentType).toBe('application/json');
-    // Deliberately shorter than snapshot.json/trains.json (max-age=60,s-maxage=300).
-    expect(rec!.httpMetadata?.cacheControl).toBe('public, max-age=30, s-maxage=30');
+    // Shorter than snapshot.json (max-age=60, s-maxage=300): republished every 15 s.
+    expect(rec!.httpMetadata?.cacheControl).toBe('public, max-age=5');
   });
 
   test('an older observation never replaces a newer one', async () => {

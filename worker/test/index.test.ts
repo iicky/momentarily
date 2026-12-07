@@ -9,6 +9,10 @@
  * loosened, or bypassed — not just if the standalone boundary check breaks.
  */
 
+/// <reference types="node" />
+
+import { gunzipSync } from 'node:zlib';
+
 import { beforeEach, describe, expect, test, vi } from 'vitest';
 
 const fetchState = vi.hoisted(() => ({
@@ -273,18 +277,18 @@ describe('scheduled: the 5-minute pipeline gate', () => {
     // this fixture publishes no state/segment_params.json, so there are no
     // scheduled stopping patterns to pick a reference stop from and the surface
     // abstains — see the off-boundary headway test below for the case where it
-    // does write. And two per-minute PUBLISHES: v1/arrivals.json (the countdown
-    // rides the 1-minute cron, built from this tick's trip-updates) and this
-    // tick's archive/health/ record (the arrivals publish is a fail-soft write
-    // whose failures must be counted even off the boundary). No other state/
-    // object moves: no 5-minute pipeline state (vehicle_stops.json included), no
-    // snapshot, no vehicles/trip-updates archive.
+    // does write. And one per-minute archive record: this tick's archive/health/
+    // record, so a fail-soft per-minute write failure is counted even off the
+    // boundary. No other state/ object moves: no 5-minute pipeline state
+    // (vehicle_stops.json included), no snapshot, no vehicles/trip-updates
+    // archive.
     expect(keysWithPrefix(store, 'state/')).toEqual(['state/station_wait.json']);
     expect(store.has('v1/snapshot.json')).toBe(false);
     expect(keysWithPrefix(store, 'archive/vehicles/')).toHaveLength(0);
     expect(keysWithPrefix(store, 'archive/trip_updates/')).toHaveLength(0);
-    // The only v1/ write off the boundary is the per-minute arrivals object.
-    expect(keysWithPrefix(store, 'v1/')).toEqual(['v1/arrivals.json']);
+    // No v1/ write at all off the boundary: arrivals.json and trains.json are
+    // the live publisher's (live.ts).
+    expect(keysWithPrefix(store, 'v1/')).toEqual([]);
     // The health record is archived every minute now, not just on the boundary.
     expect(keysWithPrefix(store, 'archive/health/')).toHaveLength(1);
   });
@@ -444,7 +448,7 @@ describe('scheduled: the 5-minute pipeline gate', () => {
     await run(BOUNDARY_AT, BOUNDARY_AT + 2);
     const alpha = store.get('state/alpha.json')!;
     await run(BOUNDARY_AT, BOUNDARY_AT + 26); // the same tick again
-    for (const key of ['state/alpha.json', 'v1/snapshot.json', 'v1/trains.json', 'state/last_seen.json', 'state/vehicle_stops.json']) {
+    for (const key of ['state/alpha.json', 'v1/snapshot.json', 'state/last_seen.json', 'state/vehicle_stops.json']) {
       expect(putCounts.get(key), key).toBe(1);
     }
     expect(store.get('state/alpha.json')!.etag).toBe(alpha.etag);
@@ -1000,70 +1004,6 @@ describe('scheduled: alert-fetch liveness record (archive/alerts_liveness/)', ()
 
     const snapshot = jsonAt(store, 'v1/snapshot.json') as { freshness: { subway_alerts: number } };
     expect(snapshot.freshness.subway_alerts).toBe(BOUNDARY_AT);
-  });
-});
-
-describe('scheduled: trains.json publish (fail-soft on the vehicle feed)', () => {
-  const BOUNDARY_AT = 1_704_067_200; // 2024-01-01T00:00:00Z, minute 0
-
-  test('all vehicle feeds failing: v1/trains.json is left un-rewritten, never published as a fabricated empty read', async () => {
-    const { bucket, store } = fakeBucket();
-    const env: Env = { MOMENTARILY: bucket };
-    fetchState.jsonByUrl.set(FEEDS.alerts, { entity: [] });
-    fetchState.jsonByUrl.set(STATIONS_FEED, []);
-    for (const [, url] of TRIP_UPDATE_FEEDS) fetchState.protobufFailUrls.add(url);
-
-    const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(BOUNDARY_AT * 1000);
-    try {
-      await worker.scheduled(scheduledAt(BOUNDARY_AT), env, execCtx);
-    } finally {
-      nowSpy.mockRestore();
-    }
-
-    // The snapshot still publishes — a trains.json failure must never block
-    // or fail the tick it rides alongside.
-    expect(store.has('v1/snapshot.json')).toBe(true);
-    // trains.json is simply absent, not written as {positions: []} — that
-    // would assert "zero trains in NYC" when the true state is "unknown".
-    expect(store.has('v1/trains.json')).toBe(false);
-  });
-
-  test('one of eight vehicle feeds failing: v1/trains.json IS published, flagged partial via fresh_feeds', async () => {
-    const { bucket, store } = fakeBucket();
-    const env: Env = { MOMENTARILY: bucket };
-    fetchState.jsonByUrl.set(FEEDS.alerts, { entity: [] });
-    fetchState.jsonByUrl.set(STATIONS_FEED, []);
-    fetchState.protobufFailUrls.add(TRIP_UPDATE_FEEDS[0]![1]); // 'ace' fails
-    fetchState.protobufByUrl.set(
-      TRIP_UPDATE_FEEDS[1]![1], // 'bdfm' decodes normally
-      vehicleFeed({ tripId: 'a', routeId: 'F', stopId: 'A09N' }),
-    );
-
-    const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(BOUNDARY_AT * 1000);
-    try {
-      await worker.scheduled(scheduledAt(BOUNDARY_AT), env, execCtx);
-    } finally {
-      nowSpy.mockRestore();
-    }
-
-    expect(store.has('v1/trains.json')).toBe(true);
-    const trains = jsonAt(store, 'v1/trains.json') as {
-      fresh_feeds: string[];
-      expected_feeds: string[];
-      positions: unknown[];
-    };
-    // expected_feeds is the full constant set regardless of what failed —
-    // it's what a consumer diffs fresh_feeds against.
-    expect(trains.expected_feeds).toEqual(TRIP_UPDATE_FEEDS.map(([name]) => name));
-    // fresh_feeds names only the survivors: 'ace' is silently excluded, the
-    // other seven decoded and are named.
-    expect(trains.fresh_feeds).not.toContain('ace');
-    expect(trains.fresh_feeds).toHaveLength(TRIP_UPDATE_FEEDS.length - 1);
-    // The published positions still reflect exactly what DID decode — the
-    // 'ace' gap doesn't zero out the routes that came through on other feeds.
-    expect(trains.positions).toEqual([
-      { route: 'F', direction: 'north', stop: 'A09N', stopped: false, n: 1 },
-    ]);
   });
 });
 
@@ -1794,16 +1734,15 @@ describe('feed identity: end-to-end through scheduled()', () => {
   });
 });
 
-describe('v1/arrivals.json: the per-minute countdown publish', () => {
+describe('the minute run and the live objects: no publish, one arrivals sample per minute', () => {
   const BOUNDARY_AT = 1_704_067_200; // 2024-01-01T00:00:00Z, minute 0
   const NON_BOUNDARY_AT = 1_704_067_380; // +3 minutes, minute 3
 
-  interface PublishedArrivals {
+  interface ArrivalsSample {
     observed_at: number;
-    provenance: { code_sha: string; producer: string };
     fresh_feeds: string[];
     expected_feeds: string[];
-    arrivals: Record<string, { route: string; eta_epoch: number; seconds_away: number }[]>;
+    stops: Record<string, { route: string; eta_epoch: number; trip_id: string | null }[]>;
   }
 
   /** A trip-update feed with one future arrival at `stopId` on `routeId` — the
@@ -1828,76 +1767,68 @@ describe('v1/arrivals.json: the per-minute countdown publish', () => {
     }
   }
 
-  test('an off-boundary minute publishes arrivals from the trip-updates, with no snapshot', async () => {
-    const { bucket, store } = fakeBucket();
-    const env: Env = { MOMENTARILY: bucket };
-    fetchState.protobufByUrl.set(
-      TRIP_UPDATE_FEEDS[0]![1],
-      tripUpdateFeed('Q', 'q1', 'Q05S', NON_BOUNDARY_AT + 120),
-    );
+  function samples(store: Map<string, StoredObject>): ArrivalsSample[] {
+    return keysWithPrefix(store, 'archive/arrivals/')
+      .sort()
+      .map((key) => JSON.parse(gunzipSync(store.get(key)!.body as unknown as Uint8Array).toString()) as ArrivalsSample);
+  }
 
-    await runAt(env, NON_BOUNDARY_AT);
-
-    // The 5-minute pipeline stayed off, but the countdown published anyway —
-    // that is the whole reason it rides the 1-minute cron.
-    expect(store.has('v1/snapshot.json')).toBe(false);
-    const arr = jsonAt(store, 'v1/arrivals.json') as PublishedArrivals;
-    expect(arr.observed_at).toBe(NON_BOUNDARY_AT);
-    expect(arr.provenance.producer).toBe('worker');
-    expect(arr.arrivals['Q05S']).toEqual([
-      { route: 'Q', eta_epoch: NON_BOUNDARY_AT + 120, seconds_away: 120, trip_id: 'q1' },
-    ]);
-    // All eight groups round-tripped (seven empty-but-successful), so this is a
-    // complete read, not a partial one.
-    expect(arr.fresh_feeds).toEqual([...TRIP_UPDATE_FEED_NAMES]);
-    expect(arr.expected_feeds).toEqual([...TRIP_UPDATE_FEED_NAMES]);
-  });
-
-  test('a boundary minute publishes BOTH arrivals.json and snapshot.json, once, on the same tick clock', async () => {
-    const { bucket, store, putCounts } = fakeBucket();
+  test('neither v1/arrivals.json nor v1/trains.json is written by the minute run, on or off the boundary', async () => {
+    const { bucket, putCounts } = fakeBucket();
     const env: Env = { MOMENTARILY: bucket };
     fetchState.jsonByUrl.set(FEEDS.alerts, { entity: [] });
     fetchState.jsonByUrl.set(STATIONS_FEED, []);
-    // One feed carries a vehicle position (drives the 5-minute pipeline) AND a
-    // trip-update with a future stop (drives the countdown) — the two decoders
-    // read disjoint entities from the one fetched buffer.
     fetchState.protobufByUrl.set(
       TRIP_UPDATE_FEEDS[0]![1],
       new Uint8Array([
         ...vehicleFeed({ tripId: 'a', routeId: 'A', stopId: 'A01N' }),
         ...tuEntity(
           tripUpdate(tripDescriptor({ routeId: 'A', tripId: 'a', isAssigned: true, direction: 1 }), [
-            { stopId: 'A02N', arrival: BOUNDARY_AT + 90 },
+            { stopId: 'A02N', arrival: BOUNDARY_AT + 600 },
           ]),
         ),
       ]),
     );
 
-    await runAt(env, BOUNDARY_AT);
+    for (let minute = 0; minute < 5; minute++) await runAt(env, BOUNDARY_AT + minute * 60);
 
-    // Both public objects were written EXACTLY once this tick — arrivals only
-    // ever publishes in the step-0b path and is never re-written by step 8b, so
-    // a Map's final key set (which can't tell a put from an overwrite) is not
-    // enough: assert the put counts directly.
-    expect(putCounts.get('v1/arrivals.json')).toBe(1);
+    // The boundary ran the whole pipeline (the snapshot published), and still
+    // no run wrote either live object: the live publisher is their only writer.
     expect(putCounts.get('v1/snapshot.json')).toBe(1);
-    const snapshot = jsonAt(store, 'v1/snapshot.json') as { generated_at: number };
-    const arr = jsonAt(store, 'v1/arrivals.json') as PublishedArrivals;
-    expect(snapshot.generated_at).toBe(BOUNDARY_AT);
-    expect(arr.observed_at).toBe(BOUNDARY_AT);
-    expect(arr.arrivals['A02N']).toEqual([
-      { route: 'A', eta_epoch: BOUNDARY_AT + 90, seconds_away: 90, trip_id: 'a' },
-    ]);
-    // The fetch happened once per line-group — the boundary decodes the shared
-    // buffer's trip-update side once (step 0), reused by step 8b, never twice.
-    expect(fetchState.protobufCalls).toHaveLength(TRIP_UPDATE_FEEDS.length);
+    expect(putCounts.get('v1/arrivals.json')).toBeUndefined();
+    expect(putCounts.get('v1/trains.json')).toBeUndefined();
   });
 
-  test('an unfresh feed is named in fresh_feeds rather than silently publishing its stops as current', async () => {
+  test('the arrivals sample is archived exactly once per minute, from the minute run\'s own decode', async () => {
     const { bucket, store } = fakeBucket();
     const env: Env = { MOMENTARILY: bucket };
-    // The 'ace' group decodes with a real arrival; the 'si' group REJECTS every
-    // tick — a partial trip-update outage the object must self-report.
+    fetchState.jsonByUrl.set(FEEDS.alerts, { entity: [] });
+    fetchState.jsonByUrl.set(STATIONS_FEED, []);
+    fetchState.protobufByUrl.set(
+      TRIP_UPDATE_FEEDS[0]![1],
+      tripUpdateFeed('Q', 'q1', 'Q05S', BOUNDARY_AT + 900),
+    );
+
+    // Five minutes, a boundary among them: five samples, not more (the 15 s
+    // live publisher never archives) and not fewer (none was dropped with the
+    // publish).
+    const minutes = [0, 1, 2, 3, 4].map((m) => BOUNDARY_AT + m * 60);
+    for (const at of minutes) await runAt(env, at);
+
+    const got = samples(store);
+    expect(got.map((s) => s.observed_at)).toEqual(minutes);
+    for (const sample of got) {
+      expect(sample.stops).toEqual({ Q05S: [{ route: 'Q', eta_epoch: BOUNDARY_AT + 900, trip_id: 'q1' }] });
+      expect(sample.fresh_feeds).toEqual([...TRIP_UPDATE_FEED_NAMES]);
+      expect(sample.expected_feeds).toEqual([...TRIP_UPDATE_FEED_NAMES]);
+    }
+    // One fetch per feed per minute: the sample reuses the minute's decode.
+    expect(fetchState.protobufCalls).toHaveLength(TRIP_UPDATE_FEEDS.length * minutes.length);
+  });
+
+  test('an unfresh feed is named in the sample\'s fresh_feeds rather than silently archiving its stops as current', async () => {
+    const { bucket, store } = fakeBucket();
+    const env: Env = { MOMENTARILY: bucket };
     fetchState.protobufByUrl.set(
       TRIP_UPDATE_FEEDS[0]![1],
       tripUpdateFeed('A', 'a1', 'A01N', NON_BOUNDARY_AT + 60),
@@ -1912,60 +1843,32 @@ describe('v1/arrivals.json: the per-minute countdown publish', () => {
       err.mockRestore();
     }
 
-    const arr = jsonAt(store, 'v1/arrivals.json') as PublishedArrivals;
-    // Seven of eight groups round-tripped; 'si' is absent from fresh_feeds while
-    // expected_feeds stays the full set — fresh_feeds shorter than expected_feeds
-    // marks the whole surface a PARTIAL read, the honest signal a consumer needs.
-    expect(arr.fresh_feeds).not.toContain('si');
-    expect(arr.fresh_feeds).toHaveLength(TRIP_UPDATE_FEED_NAMES.length - 1);
-    expect(arr.expected_feeds).toEqual([...TRIP_UPDATE_FEED_NAMES]);
-    expect(arr.arrivals['A01N']).toHaveLength(1);
+    const [sample] = samples(store);
+    expect(sample!.fresh_feeds).not.toContain('si');
+    expect(sample!.fresh_feeds).toHaveLength(TRIP_UPDATE_FEED_NAMES.length - 1);
+    expect(sample!.expected_feeds).toEqual([...TRIP_UPDATE_FEED_NAMES]);
+    expect(sample!.stops['A01N']).toHaveLength(1);
   });
 
-  test('a total trip-update outage leaves v1/arrivals.json un-rewritten, never an empty countdown', async () => {
+  test('a total trip-update outage archives no sample', async () => {
     const { bucket, store } = fakeBucket();
     const env: Env = { MOMENTARILY: bucket };
-    // Every line-group feed rejects: publishing {arrivals: {}} as fresh would be
-    // indistinguishable from "no trains due anywhere", the fabrication the gate
-    // exists to avoid. Seed a last-good object to prove it survives untouched.
-    const prior = JSON.stringify({ observed_at: NON_BOUNDARY_AT - 60, arrivals: { Q05S: [] } });
-    store.set('v1/arrivals.json', { body: prior, etag: 'a0' });
     for (const [, url] of TRIP_UPDATE_FEEDS) fetchState.protobufFailUrls.add(url);
 
     const err = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     try {
       await runAt(env, NON_BOUNDARY_AT);
     } finally {
       err.mockRestore();
+      warn.mockRestore();
     }
 
-    // The last-good object is still there, byte-for-byte — never overwritten
-    // with a fabricated empty read.
-    expect(store.get('v1/arrivals.json')?.body).toBe(prior);
-  });
-
-  test('a total trip-update outage writes no archive/arrivals object, matching the no-publish gate', async () => {
-    const { bucket, store } = fakeBucket();
-    const env: Env = { MOMENTARILY: bucket };
-    // Every line-group feed rejects: with no fresh arrivals, nothing is
-    // published and nothing should be archived.
-    for (const [, url] of TRIP_UPDATE_FEEDS) fetchState.protobufFailUrls.add(url);
-
-    const err = vi.spyOn(console, 'warn').mockImplementation(() => {});
-    try {
-      await runAt(env, NON_BOUNDARY_AT);
-    } finally {
-      err.mockRestore();
-    }
-
-    // No arrivals object is written to the archive when arrivals were not
-    // published (when all trip-update feeds failed).
     expect(keysWithPrefix(store, 'archive/arrivals/')).toHaveLength(0);
   });
 
-  test('archive/arrivals bucket.put failure does not throw or block arrivals.json publish', async () => {
+  test('an archive/arrivals bucket.put failure does not throw', async () => {
     const { bucket: baseBucket, store } = fakeBucket();
-    // Wrap the fake bucket to reject puts to archive/arrivals, but allow others
     const failingArchiveBucket = {
       ...baseBucket,
       async put(
@@ -1979,29 +1882,18 @@ describe('v1/arrivals.json: the per-minute countdown publish', () => {
         return baseBucket.put(key, body, opts);
       },
     } as unknown as R2Bucket;
-
     const env: Env = { MOMENTARILY: failingArchiveBucket };
-    // Seed one trip so arrivals will be built and published
     fetchState.protobufByUrl.set(
       TRIP_UPDATE_FEEDS[0]![1],
       tripUpdateFeed('2', 'trip1', 'Q05S', NON_BOUNDARY_AT + 300),
     );
 
     const err = vi.spyOn(console, 'error').mockImplementation(() => {});
-    let threwError = false;
     try {
-      await runAt(env, NON_BOUNDARY_AT);
-    } catch (e) {
-      threwError = true;
+      await expect(runAt(env, NON_BOUNDARY_AT)).resolves.toBeUndefined();
     } finally {
       err.mockRestore();
     }
-
-    // Handler must not throw even though archive write failed
-    expect(threwError).toBe(false);
-    // v1/arrivals.json must still be written (publish not blocked by archive failure)
-    expect(store.has('v1/arrivals.json')).toBe(true);
-    // archive/arrivals must not be present (write failed)
     expect(keysWithPrefix(store, 'archive/arrivals/')).toHaveLength(0);
   });
 });

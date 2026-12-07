@@ -40,6 +40,7 @@
  * (~3 PUTs/hour × 24 = 72/day) so no dedupe needed yet.
  */
 
+import type { LiveHealth } from './live';
 import { createOnce } from './r2';
 import type { LastSeen } from './state';
 import type { ServiceRow } from './trip_updates';
@@ -237,17 +238,29 @@ export type WriteFailureCounts = Record<string, number>;
  * Keyed by the run exactly like archiveAlertsLiveness — see that function's
  * comment for why an overlapping/retried tick keeps both records rather than
  * overwriting.
+ *
+ * `live`, present when the Worker has a live publisher binding, is that
+ * object's state since the previous record (live.ts `readLiveHealth`): its
+ * wakes, per-object publish outcomes, and the age of each object's last
+ * successful publish; null when the object did not answer. Its publish
+ * failures are also counted in `write_failures` as `arrivals_publish` and
+ * `trains_publish`.
  */
 export async function archiveHealth(
   bucket: R2Bucket,
   writeFailures: WriteFailureCounts,
   observedAt: number,
   runId: string,
+  live?: LiveHealth | null,
 ): Promise<void> {
   await putRunObject(
     bucket,
     runArchiveKey('archive/health', observedAt, runId, '.json'),
-    JSON.stringify({ observed_at: observedAt, write_failures: writeFailures }),
+    JSON.stringify({
+      observed_at: observedAt,
+      write_failures: writeFailures,
+      ...(live !== undefined ? { live } : {}),
+    }),
     { contentType: 'application/json' },
   );
 }

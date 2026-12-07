@@ -1074,6 +1074,27 @@ def test_published_arm_label_reflects_condition_source_mix() -> None:
     assert published_arm_source_composition(off) == {}
 
 
+def test_published_arm_label_names_the_published_rule() -> None:
+    """Alerts rows carry the published rule that produced them; a window of the
+    plain-delay rule is named for it, and one straddling the rule change says it
+    is mixed. Unstamped alerts rows are the severe-only rule (label unchanged)."""
+    t0 = 1_700_000_000
+
+    def row(i: int, rule: int | None) -> PredictionRecord:
+        return replace(
+            _pred(ts=t0 + i * 300, condition="normal"),
+            published_condition="disrupted",
+            condition_source="alerts",
+            published_rule=rule,
+        )
+
+    old = [row(i, None) for i in range(3)]
+    new = [row(i, 2) for i in range(3, 6)]
+    assert published_arm_label(old) == "published_condition (alerts-primary)"
+    assert "plain delays included" in published_arm_label(new)
+    assert "mixed severe-only and plain-delay" in published_arm_label(old + new)
+
+
 def test_feed_clearance_gradeable_excludes_alerts_sourced_rows() -> None:
     """recovery_clearance grades the published arm against alert-feed clearance;
     on condition_source=='alerts' rows the published condition IS the alert feed,

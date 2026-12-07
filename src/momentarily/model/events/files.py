@@ -44,7 +44,15 @@ from pydantic_core import PydanticCustomError
 
 from momentarily.model.conventions import Model, Provenance
 from momentarily.model.events.columns import LAYOUT_VERSION, RECORDS
-from momentarily.model.events.contracts import SCHEMA_ID, CoverageInterval
+from momentarily.model.events.contracts import (
+    SCHEMA_ID,
+    CoverageInterval,
+    Headway,
+    OpenState,
+    StopEvent,
+    SupplyObservation,
+    TripMatch,
+)
 from momentarily.model.events.keys import (
     ServiceDayKey,
     UtcDayKey,
@@ -134,6 +142,89 @@ def _coverage_belongs(record: BaseModel, key: UtcDayKey | ServiceDayKey) -> bool
     return record.lineage == key.lineage and utc_day(record.interval.start) == key.day
 
 
+def _trip_match_key(record: BaseModel) -> NaturalKey:
+    assert isinstance(record, TripMatch)
+    return (record.run_id,)
+
+
+def _trip_match_belongs(record: BaseModel, key: UtcDayKey | ServiceDayKey) -> bool:
+    assert isinstance(record, TripMatch)
+    assert isinstance(key, ServiceDayKey)
+    return record.lineage == key.lineage and record.service_date == key.service_date
+
+
+def _stop_event_key(record: BaseModel) -> NaturalKey:
+    assert isinstance(record, StopEvent)
+    return (record.run_id, record.seq)
+
+
+def _stop_event_belongs(record: BaseModel, key: UtcDayKey | ServiceDayKey) -> bool:
+    assert isinstance(record, StopEvent)
+    assert isinstance(key, ServiceDayKey)
+    return record.lineage == key.lineage and record.service_date == key.service_date
+
+
+def _supply_key(record: BaseModel) -> NaturalKey:
+    assert isinstance(record, SupplyObservation)
+    return (record.source, record.route_id, record.observed_at)
+
+
+def _supply_belongs(record: BaseModel, key: UtcDayKey | ServiceDayKey) -> bool:
+    assert isinstance(record, SupplyObservation)
+    assert isinstance(key, UtcDayKey)
+    return record.lineage == key.lineage and utc_day(record.observed_at) == key.day
+
+
+def _headway_key(record: BaseModel) -> NaturalKey:
+    assert isinstance(record, Headway)
+    return (
+        record.lineage,
+        record.scope,
+        record.evidence,
+        record.ambiguity_set or "",
+        record.stop_id,
+        record.route_id,
+        record.direction,
+        record.pattern_id or "",
+        record.follower_run_id,
+        record.follower_seq,
+    )
+
+
+def _headway_belongs(record: BaseModel, key: UtcDayKey | ServiceDayKey) -> bool:
+    assert isinstance(record, Headway)
+    assert isinstance(key, ServiceDayKey)
+    return record.lineage == key.lineage and record.service_date == key.service_date
+
+
+def _open_state_key(record: BaseModel) -> NaturalKey:
+    assert isinstance(record, OpenState)
+    return (
+        record.as_of,
+        record.kind,
+        record.run_id or "",
+        record.stop_id,
+        record.route_id,
+        record.direction,
+        record.scope or "",
+        record.pattern_id or "",
+        record.evidence or "",
+        record.ambiguity_set or "",
+    )
+
+
+def _open_state_belongs(record: BaseModel, key: UtcDayKey | ServiceDayKey) -> bool:
+    """A service day's open states are its clocks at the next day's
+    build-window start (``headways.checkpoint_as_of``)."""
+    from momentarily.model.events.headways import checkpoint_as_of  # import cycle
+
+    assert isinstance(record, OpenState)
+    assert isinstance(key, ServiceDayKey)
+    return record.lineage == key.lineage and record.as_of == checkpoint_as_of(
+        key.service_date
+    )
+
+
 # Record kinds the writer can file so far: natural key and partition rule.
 # Later slices add theirs as they start writing files.
 _FILING: dict[
@@ -144,6 +235,11 @@ _FILING: dict[
     ],
 ] = {
     "coverage": (_coverage_key, _coverage_belongs),
+    "trip_match": (_trip_match_key, _trip_match_belongs),
+    "stop_event": (_stop_event_key, _stop_event_belongs),
+    "supply": (_supply_key, _supply_belongs),
+    "headway": (_headway_key, _headway_belongs),
+    "open_state": (_open_state_key, _open_state_belongs),
 }
 
 

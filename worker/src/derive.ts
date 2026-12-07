@@ -132,9 +132,10 @@ export interface RouteSnapshot {
   /** The non-planned alert types active on this route this tick (realtime +
    *  'other' namespaces; planned_work excluded), the SAME list Python's
    *  training/load_r2.build_tick_observations carries as `disruptive_types` and
-   *  feeds to derive_graded_mta_state. Severity-graded at CANONICAL_SEVERITY_FLOOR
-   *  into the published route_status.condition. Optional only for hand-built test
-   *  snapshots; deriveRouteSnapshots always populates it. */
+   *  feeds to derive_graded_mta_state. Read by resolveAlertCondition into the
+   *  published route_status.condition (severe grade plus plain delay alerts) and
+   *  the severe-only grade the recovery climatology's clock runs on. Optional
+   *  only for hand-built test snapshots; deriveRouteSnapshots always populates it. */
   disruptive_types?: string[];
 }
 

@@ -14,6 +14,7 @@ import {
   fmtAgo,
   fmtRecovery,
   NO_RECOVERY_ESTIMATE,
+  isPlainDelayOnly,
   heldFor,
   supplyBand,
   supplyBars,
@@ -533,7 +534,15 @@ function RouteCard({
 //   - withheld: fitted curve not yet graduated, no estimate published.
 //   - indeterminate: disruption outlived forecast horizon.
 //   - otherwise: median + IQR off the dwell curve.
-function RecoveryBlock({ r, inf }: { r: RouteStatus; inf: Recovery }) {
+function RecoveryBlock({
+  snap,
+  r,
+  inf,
+}: {
+  snap: Snapshot;
+  r: RouteStatus;
+  inf: Recovery;
+}) {
   if (r.condition === "unknown") {
     return (
       <>
@@ -575,6 +584,22 @@ function RecoveryBlock({ r, inf }: { r: RouteStatus; inf: Recovery }) {
             </span>
           </div>
         )}
+      </>
+    );
+  }
+
+  // A line disrupted only by a plain delay alert. The recovery estimate is
+  // fitted on severe incidents (Severe Delays, suspensions), so there is no
+  // estimate for an ordinary delay at all — not one we checked and withheld.
+  // Named before the withheld branch so that copy only shows where it is true.
+  if (isPlainDelayOnly(snap, r) && inf.recovery_minutes == null) {
+    return (
+      <>
+        <div className="section-title">Recovery forecast</div>
+        <div className="section-note">
+          No estimate for ordinary delays. Our recovery times cover severe
+          delays and suspensions only.
+        </div>
       </>
     );
   }
@@ -802,7 +827,7 @@ function RouteDrawer({
         </div>
       )}
 
-      {inf && <RecoveryBlock r={r} inf={inf} />}
+      {inf && <RecoveryBlock snap={snap} r={r} inf={inf} />}
 
       {r.alerts.length > 0 && (
         <>

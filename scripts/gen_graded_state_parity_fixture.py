@@ -9,7 +9,9 @@ condition the review scores as wrong. This fixture pins them together.
 
 The committed fixture carries, for a fixed set of MTA alert_type inputs, the
 severity tier of each type and the graded state of each type combination at both
-the canonical severe-only floor (2) and the legacy breadth floor (1). Both
+the canonical severe-only floor (2) and the legacy breadth floor (1), plus the
+published-condition rule (severe grade + the plain delay types) over the same
+combinations, the delay-type list itself and the rule version. Both
 languages replay it — tests/test_graded_state_parity.py and
 worker/test/graded_state_parity.test.ts.
 
@@ -21,8 +23,13 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from momentarily.mapping import CANONICAL_SEVERITY_FLOOR, severity_tier
-from training.recovery_baseline import derive_graded_mta_state
+from momentarily.mapping import (
+    CANONICAL_SEVERITY_FLOOR,
+    DELAY_ALERT_TYPES,
+    PUBLISHED_RULE_VERSION,
+    severity_tier,
+)
+from training.recovery_baseline import derive_graded_mta_state, published_alert_state
 
 FIXTURE_PATH = (
     Path(__file__).resolve().parent.parent
@@ -64,6 +71,9 @@ SEVERITY_TYPES: list[str] = [
     "Planned - Track Maintenance",
     "Planned Work",
     "Brand New Mystery Type",
+    # Advisory-only: the seasonal leaf notice. Unmapped -> tier 0, and not a
+    # plain delay type, so it never lifts the published condition.
+    "Expect Delays",
 ]
 
 # Route-tick alert_type combinations. Mirrors the disruptive_types the review
@@ -92,6 +102,15 @@ STATE_COMBOS: list[list[str]] = [
     ["Information", "Station Notice"],
     ["Brand New Mystery Type"],
     ["Brand New Mystery Type", "Severe Delays"],
+    # Published-rule boundaries: plain delays lift, service changes and
+    # advisories do not, and a suspension still wins.
+    ["Reroute"],
+    ["Stops Skipped"],
+    ["Express to Local"],
+    ["Expect Delays"],
+    ["Delays", "Reroute"],
+    ["Some Delays", "Suspended"],
+    ["Slow Speeds", "Severe Delays"],
 ]
 
 
@@ -109,8 +128,14 @@ def build_fixture() -> dict[str, object]:
             )
     return {
         "canonical_floor": CANONICAL_SEVERITY_FLOOR,
+        "published_rule_version": PUBLISHED_RULE_VERSION,
+        "delay_alert_types": sorted(DELAY_ALERT_TYPES),
         "severity": severity,
         "graded": graded,
+        "published": [
+            {"alert_types": combo, "expected": published_alert_state(tuple(combo))}
+            for combo in STATE_COMBOS
+        ],
     }
 
 

@@ -27,6 +27,7 @@ from collections.abc import Callable, Mapping, Sequence
 from statistics import median
 from typing import Any
 
+from momentarily.mapping import DELAY_ALERT_TYPES
 from training.episodes import Episode, extract_episodes
 from training.eval import (
     MOVEMENT_ARM_LABEL,
@@ -392,6 +393,7 @@ def episode_scorecard(
     window_end: int,
     movement_dwell_lookup: DwellLookup | None = None,
     baseline_durations_min: Sequence[float] | None = None,
+    published_truth_eps: list[Episode] | None = None,
 ) -> dict[str, Any]:
     """Assemble the event-based scorecard: onset latency, per-episode recovery,
     and false-alarm episodes, each with its event count.
@@ -422,23 +424,44 @@ def episode_scorecard(
     The `recovery_movement` arm has no pre-window population plumbed here and so
     still publishes `causal_skill: null`; callers that hold a train/eval split
     (backtest's grade_recovery_timing) reach episode_recovery directly.
+
+    `published_truth_eps` are the episodes of the published-condition rule
+    (recovery_baseline.published_mta_truth: the severe grade plus plain delay
+    alerts). When given, onset latency and false alarms — the two metrics that
+    grade the PUBLISHED arm's episodes — are scored against them instead of the
+    severe-only `truth_eps`, under a `published_truth` block naming the rule
+    version and its episode counts: grading a delay-inclusive badge against the
+    severe-only truth would count every plain-delay episode as a false alarm.
+    `recovery` stays on the severe `truth_eps`; that is the population the
+    climatology is fitted on. Omitted, the payload shape is unchanged.
     """
     model_eps = model_episodes(
         predictions, window_start=window_start, window_end=window_end
     )
     graded = [t for t in truth_eps if not t.standing]
-    standing = [t for t in truth_eps if t.standing]
+    # The episodes the published arm's onsets and false alarms are graded on.
+    arm_eps = truth_eps if published_truth_eps is None else published_truth_eps
+    arm_graded = [t for t in arm_eps if not t.standing]
+    standing = [t for t in arm_eps if t.standing]
     # Bare overlap, not the detection predicate: the lead tolerance exists to
     # credit an early call against a truth onset, and reusing it here would
     # excuse a model episode that closed before the advisory ever went up.
     gradeable_model_eps = [
         m for m in model_eps if not any(_matches(m, s, lead_sec=0) for s in standing)
     ]
+    severe_standing = [t for t in truth_eps if t.standing]
     card: dict[str, Any] = {
+        # Top-level counts describe the severe `truth_eps` population (the one
+        # recovery grades on); with `published_truth_eps`, the same counts for
+        # the published arm's own truth sit in the `published_truth` block.
         "n_truth_episodes": len(truth_eps),
         "n_model_episodes": len(model_eps),
-        "n_standing_excluded": len(standing),
-        "n_model_episodes_in_standing": len(model_eps) - len(gradeable_model_eps),
+        "n_standing_excluded": len(severe_standing),
+        "n_model_episodes_in_standing": sum(
+            1
+            for m in model_eps
+            if any(_matches(m, s, lead_sec=0) for s in severe_standing)
+        ),
         # The published condition arm this scorecard grades (model_episodes off
         # published_arm), named from its condition_source mix — 'alerts' post the
         # 2026-09-14 retirement, 'movement' before. recovery_movement below keeps
@@ -447,7 +470,7 @@ def episode_scorecard(
         "graded_arm": published_arm_label(predictions),
         "source_composition": published_arm_source_composition(predictions),
         "published_coverage": published_condition_coverage(predictions),
-        "onset_latency": onset_latency(graded, model_eps),
+        "onset_latency": onset_latency(arm_graded, model_eps),
         # Causal when the caller loaded a pre-window duration population, else
         # None (published as null, never the oracle number relabelled).
         "recovery": episode_recovery(
@@ -456,8 +479,20 @@ def episode_scorecard(
             graded_arm=SHADOW_ARM_LABEL,
             baseline_durations_min=baseline_durations_min,
         ),
-        "false_alarms": false_alarms(gradeable_model_eps, graded, movement_truth),
+        "false_alarms": false_alarms(gradeable_model_eps, arm_graded, movement_truth),
     }
+    if published_truth_eps is not None:
+        card["published_truth"] = {
+            # The rules the graded rows were published under (rows without
+            # published_rule = rule 1); the truth grades each tick by its own.
+            "rule_versions": sorted({p.published_rule or 1 for p in predictions}),
+            "rule": "per tick, the rule in force: 1 = severe-only grade; "
+            f"2 = plus plain delay alerts ({', '.join(sorted(DELAY_ALERT_TYPES))})",
+            "n_truth_episodes": len(published_truth_eps),
+            "n_standing_excluded": len(standing),
+            "n_model_episodes_in_standing": len(model_eps) - len(gradeable_model_eps),
+            "graded": ["onset_latency", "false_alarms"],
+        }
     if movement_dwell_lookup is not None:
         movement_eps = extract_episodes(
             movement_truth, {}, window_start=window_start, window_end=window_end

@@ -11560,3 +11560,385 @@ Those streams are back on their documented names; only the private
 - The index sits outside the day folder on purpose: every date-prefix reader
   (the grader, viz, the legacy backfill, older deployed readers) parses each
   object in the folder as records.
+
+## 2026-11-21 events-trip-matching
+
+origin: agent
+
+Layer 3 slice 4 (runs, pattern fit, trip matching, supply) is built. The
+next goal is the minimal gap detector, so the plan now says which later
+slices it needs. Easy to miss:
+
+- The prototype's retained-tail rule looked ahead: it removed old rows only
+  from the trailing block. The built rule keeps an old row only when it opens
+  a stop block. That gives the same stop sequence, and a prefix of the input
+  keeps exactly the rows the whole input keeps up to the prefix end.
+- Test rows from different trains can share a poll and an entity position.
+  Deduplicating on (poll, entity) alone merged them, so the key now includes
+  the row's content.
+- A greedy per-pair continuity split let one train overtake a standing one,
+  because the total hop counts tied. The split now prefers even moves.
+- Gate days pass: 95.09% on 09-15 and 92.35% on 10-19. With withheld inputs
+  the matcher picks the labelled trip for 84.8% (10-21) and 83.9% (10-22) of
+  labelled runs. scipy is not a dependency, so the assignment is a small
+  Hungarian solver per connected component; a full day takes 3–4 s.
+
+## 2026-11-21 events-trip-matching-review
+
+origin: agent
+
+An independent review of the trip matcher found these problems; each is now
+fixed and has a test:
+
+- Legacy supply counted vehicles per poll. A legacy poll is one trace object
+  that holds the rows of every feed, so each feed's records also counted
+  other feeds' vehicles. Counts are now keyed by feed and poll.
+- Track numbers were ordered by pattern position first. A train that
+  appeared later under the same trip id, at an earlier stop, renumbered the
+  first train. The first instant now comes first in the order.
+- On the fall-back night, NYCT gives trips in the repeated 01:00 hour their
+  origin plus one hundredth of a minute. The matcher did not read that
+  marker, so 87 of 115 runs in that hour stayed unmatched; now 38 do.
+- An id hit with no common stop was accepted without a time check.
+
+The match rates are now 95.04% on 09-15 and 92.32% on 10-19, so the gates
+still pass.
+## 2026-11-21 plain-delay-alerts-publish-as-delays
+
+origin: agent
+
+Owner decision: a line now reads *disrupted* (the contract's state for
+delays) when the MTA has an active non-planned plain delay alert on it, not
+only for Severe Delays. The rule lives in one list shared by Python and the
+Worker (`DELAY_ALERT_TYPES` = Delays, Some Delays, Slow Speeds; exact match),
+pinned by the graded-state parity fixture. Severe Delays and suspensions are
+unchanged. Reroutes, skipped stops, express-to-local, Part Suspended and other
+service changes still read normal, because the contract has no state for a
+reroute. Planned work and advisory-only types such as "Expect Delays" (the
+seasonal leaf notice, posted as planned work) do not count. The snapshot
+contract shape is unchanged.
+
+**Grading decision: no `TRUTH_VERSION` bump.** The severe-only truth
+(floor 2, truth_version 2) stays the model truth. The 2026-09-03 and
+2026-09-05 entries measured why tier-1 alerts must stay out of it: EM
+re-discovers ordinary Delays (about 17 times the severe mass), and folding
+them back in hides the genuine severe under-call behind deliberate filtering.
+The badge does not affect either finding. Instead, the published arm gets its
+own versioned rule (`PUBLISHED_RULE_VERSION` 2). The Worker stamps it on every
+`v1/predictions` row as `published_rule`. The review's episode scorecard
+grades the published arm's onsets and false alarms against episodes of that
+rule (`published_truth` block). It does not grade them against the severe
+truth, which would score every plain-delay episode as a false alarm. The arm
+label says "plain delays included", or "mixed" across the rule change.
+Recovery still grades on the severe episodes.
+
+Two consequences that would have been wrong if left alone:
+
+- The recovery climatology is fitted on severe-truth episodes, and its
+  "Delays" cells are the onset key of severe incidents. Serving it on a
+  plain-delay badge would quote severe durations for an ordinary delay. The
+  Worker now keeps a second, severe-only clock on the roll
+  (`severe_condition`, `severe_entered_at`, `severe_alert_type_at_entry`).
+  Climatology is served only while the severe grade is disrupted or
+  suspended, and is timed from the severe onset. A Delays -> Severe Delays
+  escalation therefore restarts the climatology clock while the badge clock
+  holds. Rolls written before this change seed the severe clock from their
+  published fields, which were the severe grade then, so an in-flight
+  incident keeps its onset across the deploy.
+- The review's escalation arm read the published archive as its "movement"
+  source. Since 2026-09-14 that archive is the alert read. With plain delays
+  in it, the alert feed would be scored against itself as unconfirmed
+  movement escalations. Only rows whose `condition_source` is not "alerts"
+  count as the archive source now; otherwise the arm uses the offline
+  movement rule.
+
+Not changed, and recorded: `movement_backfill.ticks_from_predictions` (the
+`dwell_movement` fit) reads every published row, including the alerts-sourced
+ones since 2026-09-14. Those regimes now include plain delays. This predates
+the change, and that arm's recovery is withheld from the public snapshot.
+
+**Measured effect, 2026-08-12..10-18 (68 service days, 567,443 published
+route-ticks).** Alert intervals are the rider-truth audit's own. Runs come
+from archive/alerts, and an unknown end is imputed at the median
+declared-end offset, the audit's headline convention. Episodes are the
+audit's 11,660 unplanned, fully observed rider-delay episodes. Check: the old
+rule rebuilt this way agrees with the archived alerts-sourced
+`published_condition` on 99.94% of 288,202 route-ticks. Rebuilding from the
+archive's `active_period` instead over-extends: it read 25% of route-ticks
+severe and agreed on only 69%, so it was discarded.
+
+| | old (severe-only) | new (+ plain delays) |
+|---|---|---|
+| route-ticks reading delayed | 0.17% | 11.08% |
+| rider episodes covered (any delayed tick during the episode) | 1.1% (126) | 34.5% (4,026) |
+| lag, delayed onset minus episode start, p25/p50/p75 min | -45 / +5 / +41 | -55 / -15 / 0 |
+| delayed route-ticks with no rider episode on the route (false-alarm proxy) | 23.6% | 58.4% |
+
+Every newly delayed tick is a "Delays" alert. No "Some Delays" or "Slow
+Speeds" alert appears in the archive window.
+The false-alarm proxy is an upper bound. It counts a tick as unmatched when
+rider truth could not judge the line: 35% of buckets are UNKNOWN, and FS, SI,
+H, SS and Z are 90% or more unknown. Rider truth is also 90% gap-only.
+Coverage stays below the audit's 37% for any alert because service-change
+alerts stay out of the badge.
+
+Per route (delayed share old -> new; episode coverage old -> new; false-alarm
+proxy new):
+
+| route | delayed | covered | eps | FA proxy |
+|---|---|---|---|---|
+| 1 | 0.1 -> 7.9% | 0.4 -> 22.5% | 516 | 62% |
+| 2 | 0.2 -> 15.2% | 0.7 -> 32.6% | 815 | 50% |
+| 3 | 0.2 -> 9.4% | 0.5 -> 29.8% | 386 | 72% |
+| 5 | 0.0 -> 11.1% | 0.0 -> 27.8% | 672 | 59% |
+| 6 | 0.0 -> 14.2% | 0.0 -> 31.3% | 873 | 40% |
+| A | 0.9 -> 38.0% | 2.6 -> 45.4% | 1,254 | 54% |
+| B | 0.2 -> 9.9% | 1.3 -> 34.4% | 450 | 52% |
+| C | 0.5 -> 20.2% | 2.2 -> 38.9% | 360 | 71% |
+| D | 0.8 -> 27.9% | 2.1 -> 36.5% | 1,016 | 54% |
+| E | 0.2 -> 23.2% | 1.1 -> 36.4% | 841 | 50% |
+| F | 0.3 -> 33.0% | 1.1 -> 41.6% | 1,027 | 58% |
+| G | 0.2 -> 6.2% | 0.0 -> 25.5% | 137 | 76% |
+| J | 0.0 -> 4.6% | 0.0 -> 19.0% | 258 | 78% |
+| L | 0.1 -> 8.2% | 0.8 -> 23.6% | 518 | 50% |
+| M | 0.0 -> 7.6% | 0.3 -> 26.4% | 341 | 74% |
+| N | 0.4 -> 18.1% | 1.2 -> 36.2% | 818 | 57% |
+| Q | 0.1 -> 14.5% | 0.7 -> 34.2% | 805 | 56% |
+| R | 0.1 -> 14.8% | 1.6 -> 40.3% | 320 | 80% |
+| W | 0.3 -> 7.2% | 1.3 -> 43.7% | 231 | 60% |
+
+The A line reads delayed 38% of its published time under the new rule, and F
+33%. All of the increase comes from plain "Delays" alerts. Whether these are long
+standing advisories or many short incidents was not measured here; riders
+will see them either way.
+
+## 2026-11-26 plain-delay-freshness-filter
+
+origin: agent
+
+Measurement only; the shipped rule is unchanged. Filter tested: a plain delay
+alert (Delays, Some Delays, Slow Speeds) makes a line read delayed only while
+`now - updated_at <= T`. `updated_at` comes from the latest version of the
+alert seen so far. Severe Delays and suspensions are unchanged.
+
+**Field.** The field is the MTA's `mercury_alert.updated_at`. It is
+trustworthy as a last-update time. Over 7,784 non-planned alert ids and
+14,174 archived versions (2026-07-21..10-20):
+
+- No version lacks `updated_at`, and no two versions of one id share it.
+- `observed_at - updated_at` has a median of 142 s and a p95 of 288 s. 97.5%
+  of versions land within one poll; the max is 2,099 s. The archive therefore
+  sees each stamped update within about one poll. That lag holds month by
+  month (p50 163, 146, 136, 131 s).
+- The stamp tracks real edits. Of 6,390 consecutive version pairs, 238 (3.7%)
+  changed nothing visible. The rest changed the header, the description, the
+  active period or the routes. Period-only changes are the largest class
+  (1,894).
+
+The text and period diff between polls is no alternative. The archive keys
+on `(id, updated_at)`, so it holds no un-stamped versions to diff. The
+2026-10-20 silent edits (6 of 170 pairs, all `active_period`) are updates the
+archive and this filter cannot see. Freshness here is therefore a slight
+lower bound. The `numbered` feed's per-poll ids do not apply: this archive is
+the camsys alerts feed. Updates on plain Delays come every 13 min at the
+median (p25 6.8, p75 26, p90 56; n = 5,786).
+
+**Effect.** The window is 2026-08-12..10-18, with the same 567,443 published
+route-ticks, the same 11,660 rider episodes and the same metrics as the
+2026-11-21 entry. Freshness starts at each version's `observed_at`, so the
+Worker could reproduce it live. "FA unjudgeable" is the share of false-alarm
+proxy ticks where every direction of rider truth is UNKNOWN.
+
+| rule | delayed | covered | lag p50 | FA proxy | FA unjudgeable | A | F |
+|---|---|---|---|---|---|---|---|
+| old (severe-only) | 0.2% | 1.1% | +5 | 23.6% | 13.3% | 0.9% | 0.3% |
+| option 1 (no filter) | 11.1% | 34.5% | -15 | 58.4% | 9.8% | 38.0% | 33.0% |
+| T = 10 min | 4.6% | 26.9% | 0 | 55.9% | 11.2% | 14.7% | 11.0% |
+| T = 20 min | 7.1% | 30.4% | -5 | 56.7% | 11.0% | 21.8% | 17.4% |
+| T = 30 min | 8.1% | 31.7% | -5 | 56.8% | 10.8% | 24.8% | 20.3% |
+| T = 60 min | 9.3% | 33.1% | -10 | 57.1% | 10.3% | 29.4% | 24.3% |
+
+16.1% of option 1's flagged route-ticks come only from plain delay alerts
+last updated more than 60 min earlier.
+
+Negative result: freshness does not improve precision. The false-alarm proxy
+moves only 58.4% -> 55.9% even at T = 10, where the filter cuts flagged time
+by 59% and coverage by 7.6 points. Stale and fresh Delays time overlaps rider
+episodes at almost the same rate. The filter therefore mainly trades
+exposure for coverage, mostly on A and F. It does not separate real delays
+from posted-but-over ones.
+
+Known grading defect, recorded and not fixed here: `review.py` builds the
+published truth with rule 2 for every row. A window holding archived rule-1
+rows would score the tier-1 episodes those rows deliberately did not show as
+missed detections. The fix is to build the truth per row by
+`published_rule`, or to grade the two rule cohorts apart, with a
+mixed-window test.
+
+## 2026-11-26 published-truth-per-row-rule-and-poll-lag-correction
+
+origin: agent
+
+**Correction to plain-delay-freshness-filter above.** The entry says 97.5% of
+versions land within one poll (300 s). The script behind that number counted
+`0 <= observed_at - updated_at <= 330`, not `<= 300`. The correct counts over
+14,174 versions are:
+
+- 13,592 (95.9%) within 0..300 s;
+- 347 (2.4%) over 300 s;
+- 235 (1.7%) slightly negative, i.e. observed before the stamp.
+
+The median (142 s) and the p95 (288 s) stand. So does the conclusion that
+`updated_at` is trustworthy.
+
+**Grading fix.** The review built the published arm's truth with rule 2
+(plain delays included) for every tick. A window straddling the rule change
+would then score the plain-delay episodes that rule-1 rows deliberately did
+not show as missed detections. The fix:
+
+- `published_mta_truth` now grades each tick by the rule in force then.
+  `published_rule_by_tick` reads that rule off the archived rows'
+  `published_rule`. A row without the field is rule 1. A tick no row covers
+  carries the latest earlier rule forward, because the Worker deploys one rule
+  fleet-wide.
+- The scorecard's `published_truth` block reports the rule versions present
+  in the window (`rule_versions`).
+- A test covers a window straddling the change: a rule-1 Delays episode is not
+  a truth episode, a rule-2 one is, and severe episodes count under both.
+
+## 2026-11-26 events-stop-events
+
+origin: agent
+
+Stop events with arrival bounds and "next"-family departures are built. Two
+findings were not obvious:
+
+- Slice 4 keeps an old row when it opens a stop block. On 2026-11-01, 592
+  numbered arrivals (1.1%) opened with an old `vehicle_timestamp`, 439 of
+  them more than 12 hours old. The §3.2 widening moved their `after` back to
+  that time, and the "next" arrival p99 became 36,703 s. An old row now
+  reports no time (p99 73 s), and its event is flagged `held_old_timestamp`.
+  Runs whose every row is old emit nothing. The prototype dropped old rows,
+  so its figures never showed this.
+- On 10-22 one event has a departure that ends in the same second as its
+  arrival. Two `numbered` fetches finished in one second: the first showed
+  the train stopped at 212N, the second past it. The §3.2 tie rule gives
+  both bounds as `(1792708341, 1792708402]`, which is correct.
+
+Arrival containment against `archive/traversals` is 98.47% on 08-12 and
+98.76% on 09-15 (96.57% and 97.62% without widening). Pattern fields agree
+with TripMatch for all 1,073,780 events on eight days.
+## 2026-11-29 plain-delay-review-fixes
+
+origin: agent
+
+These are review fixes on top of the plain-delay rule. The rule itself is
+unchanged.
+
+- Rider-facing copy: the line drawer told riders on every withheld card that
+  "our recovery times did not hold up when we checked them". A card disrupted
+  only by a plain delay never had an estimate, because the climatology covers
+  severe incidents only. Those cards now say there is no estimate for ordinary
+  delays. The old wording stays on the cards where it is true.
+- Grading took the rule per five-minute bucket as the maximum across every
+  route and run. A rule-1 row that shared a bucket with a rule-2 row across
+  the deploy was therefore graded as rule 2. The rule is now read per
+  route-tick. Where one route-tick holds rows of both rules, the rule of the
+  not-normal row the model episode reads applies; otherwise the lower rule
+  applies.
+- Escalation source: the `!= "alerts"` filter kept post-cutover
+  `schedule`/`unknown` rows. A test confirms the failure: a window of alerts
+  rows plus one line's not_scheduled/unknown rows chose the archive as its
+  source, and its not_scheduled run would have counted as an escalation. The
+  source now keeps only rows before the first alerts-sourced row.
+- The Worker's two alert clocks now advance in one function, and multi-tick
+  tests cover three cases. Delays -> Severe Delays keeps the badge onset while
+  the climatology times from the severe onset. Severe clearing under a
+  standing plain delay stops the climatology. Plain delays alone never serve
+  it.
+
+## 2026-11-29 events-headways
+
+origin: agent
+
+Pattern-scope service headways and open gaps are built. Three findings were
+not obvious:
+
+- A "next"-family passing is timed by its departure, so a pattern's last
+  stop never has one: the train ends its trip there. Its clock read
+  `scheduled_no_observation` all day. That stop now schedules no passing.
+  On 2026-11-01 the whole-day episodes with good coverage fell from 204 to
+  161.
+- Most "next"-family origins are never observed. Of the patterns with 10 or
+  more trips, 22 of 45 numbered and L first stops have any headway on 10-22
+  and 11 of 28 on 11-01. The 1 train has no event at 101S on either day; its
+  runs first appear at 103S or 104S. "Last"-family origins are observed (69
+  of 69, 49 of 50). The clocks there stay `scheduled_no_observation`.
+- The "next" series runs long against the schedule. Per (pattern, stop,
+  time band), observed over scheduled medians are 1.07, 1.17 and 1.10 on
+  10-22, 10-24 and 11-01, against 1.03, 1.00 and 1.01 for "last". 9.2% and
+  11.0% of "next" headways are 1.75 to 2.25 times the scheduled gap,
+  against 6.6% and 4.3% of "last" ones. A train never seen stopped (13-15%
+  of interior blocks, Gate B) closes no service gap. This cause is an
+  inference.
+
+## 2026-11-30 events-headways-review
+
+origin: agent, after an independent review
+
+Corrections to the 2026-11-29 events-headways entry:
+
+- Neither terminal of a "next" pattern keeps a clock any more. At the first
+  stop the trains are mostly not in the feed yet: on 10-22, 202 of 234 1-S
+  runs first appear at 103S. On 2026-11-01 the whole-day
+  `scheduled_no_observation` episodes with good coverage fell from 204 to
+  128.
+- A D + 1 train can pass a stop ahead of a late D train. Without D + 1's
+  passings, 52 headways on 10-22 took an earlier leader, and 44 of them were
+  30 minutes or more off (709S: 19,360 s against 396 s).
+- The cause of the long "next" series is now traced, not inferred. On 10-22,
+  43.9% of the near-double "next" headways contain a train of the pattern
+  that was named as the next stop and then passed it without a STOPPED_AT:
+  a dwell shorter than the 60 s poll. About 4.6% of all "next" headways are
+  doubled this way.
+- The tail is affected too. On 10-22, 3,349 closed "next" headways (4.5%)
+  are 3 or more times the schedule, and 79.5% of them are artifacts of the
+  evidence rule. Same-pattern trains were at or through the stop but never
+  entered the series: 68.0% were named and then passed, 10.5% passed
+  unnamed. For "last" the artifact share is 26.1% of 2,433. Open "next"
+  clocks that cross 3 times the schedule were already false when they
+  crossed in 74.3% of 2,714 crossings ("last" 19.2%). Against the cell
+  median instead of the schedule, the artifact share of headways 3 or more
+  times the median is 77.9%; at 8 times it is still 35%. No threshold makes
+  the "next" service series safe for a gap detector on its own. Layer 5
+  needs passage evidence as a hold signal, never as a service-gap reset.
+- `uncovered_s > 0` marks 118,838 of 369,888 headways on 10-22, mostly
+  from the 70–120 s `late` stretches. With 120 s or more it is 85,052.
+
+## 2026-11-30 events-headways-tail-bounds
+
+origin: agent, after an independent review
+
+Correction to the 2026-11-30 events-headways-review entry. The 79.5% (3x the
+schedule) and 77.9% (3x the cell median) artifact shares are upper bounds.
+The trace proves that observations are missing, not that the dropped trains
+stopped: a train running express through the stop looks the same. The rule
+that counts 1-5 dropped trains as artifacts and 6 or more as a bypass is an
+untested assumption. Validation is under way: run time across the stop
+against trains seen stopped there, and trip updates that drop or skip the
+stop.
+
+## 2026-11-30 events-headways-tail-validation
+
+origin: agent, after an independent review
+
+Validation of the tail bounds on 10-22 (next family). Most dropped trains did
+stop. Of 2,466 named-then-past trains in spans 3 or more times the normal,
+run time across the stop says 76.4% stopped and 7.0% skipped. Trains seen
+stopped give a similar false skip rate (8.8%). Their trip updates list the
+stop through the pass for 99.7% of them. About 10% of 590 unnamed passages
+are real skips. The artifact share at 3 or more times the normal is 58% to
+73% (at 5 times, 47% to 61%), not 77.9%. The six-train bypass rule is wrong.
+19 of the 34 spans with 6 or more dropped trains are real bypasses, all with
+31 or more trains. The other 15 are stopping trains. Bypass needs trip-update
+removal or SKIPPED, not a train count.

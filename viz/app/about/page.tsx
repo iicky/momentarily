@@ -36,12 +36,13 @@ export default function AboutPage() {
 
         <h2 className="grp">How status is decided</h2>
         <p>
-          A line&apos;s condition is set by the severity of what the MTA has
-          announced. An active non-planned alert at a severe tier — Severe Delays
-          or a suspension — reads as disrupted or suspended. A planned No
-          Scheduled Service alert reads as not scheduled. Everything else reads
-          as normal. The alert feed drives the condition call; train movement
-          does not.
+          A line&apos;s condition is set by what the MTA has announced. An
+          active non-planned suspension reads as suspended; Severe Delays or a
+          plain delay alert (Delays, Some Delays, Slow Speeds) reads as
+          disrupted. A planned No Scheduled Service alert reads as not
+          scheduled. Everything else, including reroutes, skipped stops and
+          planned work, reads as normal. The alert feed drives the condition
+          call; train movement does not.
         </p>
         <p>
           Train movement drives separate surfaces: the per-segment and

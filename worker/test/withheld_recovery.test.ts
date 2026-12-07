@@ -18,12 +18,14 @@ import { describe, expect, test } from 'vitest';
 
 import schema from '../../schema/snapshot.schema.json';
 import type { RouteRoll } from '../src/alpha';
+import { advanceAlertClocks } from '../src/alpha';
 import { deriveRouteSnapshots } from '../src/derive';
 import { buildPredictionRows, writePredictions } from '../src/grading';
+import { PUBLISHED_RULE_VERSION } from '../src/mapping';
 import type { RecoveryBaselineDoc, TrainedParams } from '../src/params';
 import { parseTrainedParams } from '../src/params';
 import type { Inference, Snapshot } from '../src/snapshot';
-import { TICK_SECONDS, buildSnapshot, projectInference } from '../src/snapshot';
+import { TICK_SECONDS, buildSnapshot, projectInference, resolveAlertCondition } from '../src/snapshot';
 
 const ajv = new Ajv2020({ allErrors: true, strict: false });
 const validate = ajv.compile(schema);
@@ -220,6 +222,9 @@ describe('published snapshot withholds fitted recovery, grading stream keeps it'
     expect('recovery_withheld' in jRow).toBe(false);
     // The published context it is graded against comes from the same tick.
     expect(jRow.published_condition).toBe(snapshot.route_status.J!.condition);
+    // Every row names the published-condition rule it was produced under, so
+    // the review grades a window straddling a rule change per row.
+    expect(written.every((r) => r.published_rule === PUBLISHED_RULE_VERSION)).toBe(true);
   });
 
   test('graduation republishes the fitted numbers; withholding nulls them', () => {
@@ -345,5 +350,156 @@ describe('recovery climatology is served on the ONSET alert type, not the drifti
     expect(inf.recovery_baseline_n).toBe(10);
     expect(inf.recovery_minutes).not.toBeNull();
     expect(inf.recovery_minutes!).toBeLessThan(100);
+  });
+
+  test('a route disrupted only by a plain Delays alert is not served the severe climatology', () => {
+    // The published condition now reads disrupted on an ordinary Delays alert,
+    // but the climatology is fitted on severe-truth episodes, and its "Delays"
+    // cell is the onset key of SEVERE incidents. Serving it here would quote
+    // severe-incident durations for an ordinary delay, so recovery stays withheld.
+    const win = { window_start: NOW - 100_000, window_end: NOW };
+    const baseline: RecoveryBaselineDoc = {
+      schema_version: '1',
+      trained_at: NOW,
+      min_samples: 5,
+      ...win,
+      severity_floor: 2,
+      n_episodes: 10,
+      cells: {
+        R: { Delays: { n: 10, level: 'route', ...win, samples_min: [10, 15, 20, 25, 30, 35, 40, 45, 50, 55] } },
+      },
+      by_alert_type: {},
+      system: { n: 10, level: 'system', ...win, samples_min: [10, 15, 20, 25, 30, 35, 40, 45, 50, 55] },
+    };
+    const roll: RouteRoll = {
+      ...disruptedRoll(),
+      published_condition: 'disrupted',
+      condition_entered_at: NOW - 30 * MIN,
+      severe_condition: 'normal',
+      severe_entered_at: NOW - 30 * MIN,
+      severe_alert_type_at_entry: 'Delays',
+    };
+    const snapshot = buildSnapshot({
+      generatedAt: NOW,
+      alertsFreshness: NOW,
+      routeSnapshots: deriveRouteSnapshots(
+        {
+          entity: [
+            alertEntity({ id: 'lmm:alert:98', alertType: 'Delays', route: 'R', periods: [{ start: NOW - 30 * MIN }] }),
+          ],
+        },
+        NOW,
+      ),
+      rolls: { R: roll },
+      trainedParams: trained(['R']),
+      tickSeconds: TICK_SECONDS,
+      recoveryBaseline: baseline,
+      vehicleFreshFeeds: [],
+      vehicleExpectedFeeds: [],
+    });
+    const rs = snapshot.route_status.R!;
+    expect(rs.condition).toBe('disrupted');
+    expect(rs.condition_entered_at).toBe(NOW - 30 * MIN);
+    expect(rs.recovery!.recovery_source).not.toBe('climatology');
+    expect(rs.recovery!.recovery_minutes).toBeNull();
+  });
+});
+
+describe('severe clock wiring across ticks (advanceAlertClocks -> buildSnapshot)', () => {
+  const win = { window_start: NOW - 100_000, window_end: NOW };
+  // Route cells far apart, so which cell (and which elapsed time) served is
+  // observable: the onset "Severe Delays" cell runs 100-190 min.
+  const baseline: RecoveryBaselineDoc = {
+    schema_version: '1',
+    trained_at: NOW,
+    min_samples: 5,
+    ...win,
+    severity_floor: 2,
+    n_episodes: 10,
+    cells: {
+      R: {
+        'Severe Delays': {
+          n: 10,
+          level: 'route',
+          ...win,
+          samples_min: [100, 110, 120, 130, 140, 150, 160, 170, 180, 190],
+        },
+      },
+    },
+    by_alert_type: {},
+    system: { n: 10, level: 'system', ...win, samples_min: [100, 110, 120, 130, 140, 150, 160, 170, 180, 190] },
+  };
+
+  /** Run the route through one tick per alert-type list, as runMinute does:
+   * resolve both conditions, advance the roll's clocks, publish. */
+  function run(typesByTick: string[][]) {
+    let roll: RouteRoll | undefined;
+    const out = [];
+    for (const [i, types] of typesByTick.entries()) {
+      const t = NOW + i * TICK_SECONDS;
+      const snaps = deriveRouteSnapshots(
+        {
+          entity: types.map((alertType, j) =>
+            alertEntity({ id: `lmm:alert:${700 + j}`, alertType, route: 'R', periods: [{ start: NOW - HOUR }] }),
+          ),
+        },
+        t,
+      );
+      const rs = snaps.get('R');
+      const { condition, severe_condition } = resolveAlertCondition(
+        rs?.disruptive_types ?? [],
+        rs?.is_not_scheduled ?? false,
+        true,
+      );
+      roll = {
+        ...disruptedRoll(),
+        ...advanceAlertClocks(roll, condition, severe_condition, rs?.primary_alert_type ?? null, t),
+      };
+      const snapshot = buildSnapshot({
+        generatedAt: t,
+        alertsFreshness: t,
+        routeSnapshots: snaps,
+        rolls: { R: roll },
+        trainedParams: trained(['R']),
+        tickSeconds: TICK_SECONDS,
+        recoveryBaseline: baseline,
+        vehicleFreshFeeds: [],
+        vehicleExpectedFeeds: [],
+      });
+      out.push({ t, rs: snapshot.route_status.R! });
+    }
+    return out;
+  }
+
+  test('plain delays only, over many ticks, never serve the climatology', () => {
+    for (const { rs } of run(Array.from({ length: 6 }, () => ['Delays']))) {
+      expect(rs.condition).toBe('disrupted');
+      expect(rs.recovery!.recovery_source).not.toBe('climatology');
+    }
+  });
+
+  test('Delays -> Severe Delays: badge clock holds, climatology times from the severe onset', () => {
+    const ticks = run([['Delays'], ['Delays'], ['Severe Delays'], ['Severe Delays'], ['Severe Delays']]);
+    for (const { rs } of ticks) expect(rs.condition_entered_at).toBe(NOW);
+    expect(ticks[1]!.rs.recovery!.recovery_source).not.toBe('climatology');
+    const severeOnset = ticks[2]!.t;
+    const last = ticks[4]!;
+    expect(last.rs.recovery!.recovery_source).toBe('climatology');
+    // Remaining duration off the onset cell at elapsed = last - severe onset
+    // (10 min), not at elapsed since the badge onset (20 min): median of
+    // [90..180] is 135.
+    expect((last.t - severeOnset) / 60).toBe(10);
+    expect(last.rs.recovery!.recovery_minutes).toBe(135);
+  });
+
+  test('severe clearing while a plain delay stays: badge holds, climatology stops', () => {
+    const ticks = run([['Severe Delays', 'Delays'], ['Severe Delays', 'Delays'], ['Delays'], ['Delays']]);
+    for (const { rs } of ticks) {
+      expect(rs.condition).toBe('disrupted');
+      expect(rs.condition_entered_at).toBe(NOW);
+    }
+    expect(ticks[1]!.rs.recovery!.recovery_source).toBe('climatology');
+    expect(ticks[2]!.rs.recovery!.recovery_source).not.toBe('climatology');
+    expect(ticks[3]!.rs.recovery!.recovery_source).not.toBe('climatology');
   });
 });

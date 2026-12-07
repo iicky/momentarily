@@ -18,7 +18,7 @@ import pytest
 
 from momentarily.hmm import Observation
 from training import recovery_baseline as rb
-from training.episodes import TICK_SECONDS, Episode
+from training.episodes import TICK_SECONDS, Episode, extract_episodes
 from training.recovery_baseline import (
     MIN_CELL_SAMPLES,
     PopulationEpisode,
@@ -358,3 +358,69 @@ def test_write_recovery_baseline_defers_pointer_when_transactional(
     # for the transactional flush at the end of the run.
     assert client.puts == [f"{pp.VERSIONED_RECOVERY_BASELINE_PREFIX}v{trained_at}.json"]
     assert [p.key for p in pending] == [pp.RECOVERY_BASELINE_KEY]
+
+
+def _row(route: str, ts: int, rule: int | None, cond: str = "normal") -> Any:
+    return SimpleNamespace(
+        route=route,
+        ts=ts,
+        published_rule=rule,
+        published_condition=cond,
+        condition=cond,
+    )
+
+
+def test_published_truth_grades_each_tick_by_its_own_rule() -> None:
+    """A window straddling the published-rule change: rows before it carry no
+    published_rule (rule 1, severe-only), rows after carry rule 2. A plain-delay
+    episode in the rule-1 half was deliberately not shown, so it must not be a
+    published-truth episode (it would grade as a miss); the same episode in the
+    rule-2 half must be one. Severe incidents count under both rules, and a tick
+    no row covers inherits the latest rule before it."""
+    t0 = 1_700_000_100
+    tick = [t0 + k * TICK_SECONDS for k in range(30)]
+    rows = [_row(r, tick[k], None) for k in range(10) for r in "ABC"]
+    rows += [_row(r, tick[k], 2) for k in range(10, 20) for r in "ABC"]
+    rule_at = rb.published_rule_by_route_tick(cast("Any", rows))
+    assert [rule_at("A", tick[k]) for k in (0, 9, 10)] == [1, 1, 2]
+    assert rule_at("D", tick[25]) == 2
+    assert rule_at("A", t0 - TICK_SECONDS) == 1
+
+    obs = [_obs("A", tick[k], ("Delays",)) for k in (2, 3, 4)]  # rule-1 era
+    obs += [_obs("B", tick[k], ("Delays",)) for k in (12, 13, 14)]  # rule-2 era
+    obs += [_obs("C", tick[k], ("Severe Delays",)) for k in (3, 4)]
+    obs += [_obs("D", tick[k], ("Some Delays",)) for k in (22, 23)]  # no rows
+    truth = rb.published_mta_truth(obs, rule_at)
+    eps = extract_episodes(truth, {}, window_start=tick[0], window_end=tick[29])
+    assert sorted(e.route for e in eps) == ["B", "C", "D"]
+    assert truth[("A", tick[3])] == "normal"
+
+
+def test_published_truth_keeps_each_rows_rule_within_a_shared_bucket() -> None:
+    """Two runs straddling the deploy write the same five-minute bucket: route A
+    only has a rule-1 row there (showing normal over a plain Delays alert), while
+    route B has a rule-2 row. A's tick must grade by rule 1, not inherit B's
+    rule 2. Where one route-tick holds rows of both rules, the rule of the row
+    the model episode reads (a not-normal one) applies."""
+    t = 1_700_000_100
+    rows = [
+        _row("A", t, None),
+        _row("B", t + 30, 2, cond="disrupted"),
+        _row("C", t, None),
+        _row("C", t + 30, 2, cond="disrupted"),
+        _row("E", t, None),
+        _row("E", t + 30, 2),
+    ]
+    rule_at = rb.published_rule_by_route_tick(cast("Any", rows))
+    assert rule_at("A", t) == 1
+    assert rule_at("B", t) == 2
+    assert rule_at("C", t) == 2  # the disrupted rule-2 row is what the model read
+    assert rule_at("E", t) == 1  # both rows read normal: the lenient rule
+    obs = [_obs(r, t, ("Delays",)) for r in "ABCE"]
+    truth = rb.published_mta_truth(obs, rule_at)
+    assert truth == {
+        ("A", t): "normal",
+        ("B", t): "disrupted",
+        ("C", t): "disrupted",
+        ("E", t): "normal",
+    }

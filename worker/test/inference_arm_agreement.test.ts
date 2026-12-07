@@ -170,11 +170,11 @@ describe('recovery: arm agreement — arms that disagree must not compose into a
     const status = snap.route_status.J!;
     const inf = status.recovery!;
 
-    // Preconditions: the published condition is the alert-graded read — an
-    // ordinary Delays alert is sub-floor, so it grades 'normal' (source
-    // 'alerts') — while the alert shadow reads a confident disruption. The
-    // recovery arm keys off the movement regime internally.
-    expect(status.condition).toBe('normal');
+    // Preconditions: the published condition is the alert read — an ordinary
+    // Delays alert now reads disrupted (source 'alerts') — and the alert shadow
+    // reads a confident disruption too. The recovery arm keys off the movement
+    // regime internally, which reads normal: that is the disagreement.
+    expect(status.condition).toBe('disrupted');
     expect(status.condition_source).toBe('alerts');
     expect(inf.recovery_source).toBe('movement');
 
@@ -188,8 +188,8 @@ describe('recovery: arm agreement — arms that disagree must not compose into a
     expect(graded.recovery_minutes_high).toBe(MAX_RECOVERY_MINUTES);
     expect(inf.recovery_minutes).toBeNull();
 
-    // p_normal_in_30min forecasts the PUBLISHED condition, which is normal, so
-    // "still normal in 30 min" is a correct and well-measured claim, and the
+    // p_normal_in_30min forecasts the movement regime the recovery arm keys
+    // off, which is normal, so "still normal in 30 min" is a well-measured claim, and the
     // arm-agreement guard deliberately does not withhold it. The publish gate
     // does, because it came off the same fitted curve: it survives in the
     // graded object and is absent from the public recovery block entirely.
@@ -238,9 +238,9 @@ describe('recovery: arm agreement — arms that disagree must not compose into a
     expect(inf.recovery_source).toBe('schedule');
     expect(inf.overdue).toBe(true);
     expect(inf.resumes_at).toBe(NOW);
-    // Published is the alert-graded read; the situation Delays is sub-floor, so
-    // 'normal', while the recovery arm's schedule countdown fires internally.
-    expect(status.condition).toBe('normal');
+    // Published is the alert read; the situation Delays now reads disrupted,
+    // while the recovery arm's schedule countdown fires internally.
+    expect(status.condition).toBe('disrupted');
 
     // Same invariant as the J row: no determinate zero-width zero under a
     // live disruption claim.
@@ -381,9 +381,9 @@ describe('recovery: arm agreement — arms that disagree must not compose into a
       movement: { state: 'disrupted', entered_at: NOW - 30 * MIN },
     });
     const inf = snap.route_status.J!.recovery!;
-    // Published is alert-graded — ordinary Delays is sub-floor → 'normal'; the
+    // Published is the alert read — ordinary Delays reads disrupted; the
     // recovery arm sees the movement 'disrupted' regime internally.
-    expect(snap.route_status.J!.condition).toBe('normal');
+    expect(snap.route_status.J!.condition).toBe('disrupted');
     expect(inf.recovery_source).toBe('movement');
     // A real movement-curve estimate, not the withheld ceiling — read off the
     // graded object, since the fitted arm publishes no number.
@@ -413,10 +413,10 @@ describe('recovery: arm agreement — arms that disagree must not compose into a
   });
 
   test('H-style row (no movement read, alert-arm dwell estimate) keeps its estimate', () => {
-    // No movement state this tick; the published condition is the alert-graded
-    // read (ordinary Delays is sub-floor → 'normal'), while the recovery block
-    // falls to the alert-HMM arm — the arm is_disrupted itself comes from, so
-    // the arms agree and nothing is withheld. Live H published 80 [55,100] this way.
+    // No movement state this tick; the published condition is the alert read
+    // (ordinary Delays reads disrupted), while the recovery block falls to the
+    // alert-HMM arm — the arm is_disrupted itself comes from, so the arms agree
+    // and nothing is withheld. Live H published 80 [55,100] this way.
     const snap = build({
       routeId: 'H',
       roll: roll('disrupted'),
@@ -432,7 +432,7 @@ describe('recovery: arm agreement — arms that disagree must not compose into a
     });
     const status = snap.route_status.H!;
     const inf = status.recovery!;
-    expect(status.condition).toBe('normal');
+    expect(status.condition).toBe('disrupted');
     expect(inf.recovery_source).toBe('hmm');
     const graded = snap.full.get('H')!;
     expect(graded.recovery_indeterminate).toBe(false);

@@ -40,7 +40,7 @@
  */
 
 import type { AlphaState, RouteRoll } from './alpha';
-import { alertConditionOnset, alertConditionTypeAtOnset, readAlphaState, reseedForNewParams, writeAlphaState } from './alpha';
+import { advanceAlertClocks, readAlphaState, reseedForNewParams, writeAlphaState } from './alpha';
 import type { WriteFailureCounts } from './archive';
 import {
   archiveAlertsLiveness,
@@ -1067,36 +1067,29 @@ export async function runMinute(
           ? (routeSnap?.primary_alert_type ?? null)
           : (prevRoll.alert_type_at_entry ?? null);
 
-      // The published condition (severity-graded alert read) and its onset —
-      // the alert regime's own clock, back-dated to when this graded state
-      // began (alertConditionOnset), published as route_status.condition_entered_at
-      // on the alerts arm and null on schedule/unknown.
-      const { condition: publishedCondition } = resolveAlertCondition(
-        routeSnap?.disruptive_types ?? [],
-        routeSnap?.is_not_scheduled ?? false,
-        alertsFeedUsable,
-      );
-      const conditionEnteredAt = alertConditionOnset(
-        prevRoll,
-        publishedCondition,
-        observedAt,
-      );
-      // The primary alert type at that same onset — carried while the condition
-      // holds so the recovery climatology serves on the onset key, not the
-      // current tick's primary (which drifts as alert types change mid-incident).
-      const conditionAlertTypeAtEntry = alertConditionTypeAtOnset(
-        prevRoll,
-        publishedCondition,
-        routeSnap?.primary_alert_type ?? null,
-      );
-
+      // The published condition (alert read) and its onset — the alert regime's
+      // own clock, back-dated to when this state began (alertConditionOnset),
+      // published as route_status.condition_entered_at on the alerts arm and
+      // null on schedule/unknown. The severe-only grade runs its own clock
+      // beside it: the recovery climatology serves on that one (see
+      // RouteRoll.severe_condition).
+      const { condition: publishedCondition, severe_condition: severeCondition } =
+        resolveAlertCondition(
+          routeSnap?.disruptive_types ?? [],
+          routeSnap?.is_not_scheduled ?? false,
+          alertsFeedUsable,
+        );
       newAlphaState.routes[routeId] = {
         filter: result.state,
         published: result.published,
         alert_type_at_entry: alertTypeAtEntry,
-        published_condition: publishedCondition,
-        condition_entered_at: conditionEnteredAt,
-        condition_alert_type_at_entry: conditionAlertTypeAtEntry,
+        ...advanceAlertClocks(
+          prevRoll,
+          publishedCondition,
+          severeCondition,
+          routeSnap?.primary_alert_type ?? null,
+          observedAt,
+        ),
       };
     }
     step(`4b-forward(${allRoutes.size}r)`);

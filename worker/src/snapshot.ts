@@ -29,6 +29,7 @@
  */
 
 import type { RouteRoll } from './alpha';
+import { severeClock } from './alpha';
 import type { Arrivals } from './arrivals';
 import { deriveArrivals } from './arrivals';
 import type { ParamsProvenance, Provenance } from './buildinfo';
@@ -46,7 +47,7 @@ import type { HeadwayObservation } from './headway';
 import { conditionalRecovery, pLeaveBy } from './dwell';
 import { HYSTERESIS_TICKS, N_STATES, PUBLISHED_UNKNOWN, STATES } from './hmm';
 import type { PublishedLabel } from './hmm';
-import { CANONICAL_SEVERITY_FLOOR, NO_ALERTS_FALLBACK, categoryForLabel, coarseStatus, deriveGradedMtaState } from './mapping';
+import { CANONICAL_SEVERITY_FLOOR, NO_ALERTS_FALLBACK, categoryForLabel, coarseStatus, deriveGradedMtaState, derivePublishedAlertState } from './mapping';
 import type { DwellQuantiles, RecoveryBaselineDoc, RidershipBaselineDoc, ServiceWeightBaselineDoc, TrainedParams } from './params';
 import { dwellForRouteState, movementDwellFor, paramsForRoute, publicProvUrl, versionedParamsKey } from './params';
 import type { ClimatologyRecovery } from './recovery';
@@ -317,12 +318,13 @@ export function projectInference(
 interface RouteStatusOut {
   route_id: string;
   alerts: string[];
-  // Severity axis — the published current state, severity-graded from the alert
-  // feed (resolveAlertCondition): normal / disrupted / suspended off the SAME
-  // rule training/review.py grades as truth (deriveGradedMtaState at the
-  // canonical severe-only floor), 'not_scheduled' for a planned no-service
-  // alert, else 'unknown' when the alert feed is stale/unparsed. Movement and
-  // The HMM read lives on as the shadow and cause (category / primary_alert_type) axes.
+  // Severity axis — the published current state from the alert feed
+  // (resolveAlertCondition): suspended on a suspension, disrupted on Severe
+  // Delays or a plain delay alert (Delays / Some Delays / Slow Speeds), else
+  // normal — the rule training/review.py grades the published arm against;
+  // 'not_scheduled' for a planned no-service alert, else 'unknown' when the
+  // alert feed is stale/unparsed. The HMM read lives on as the shadow and
+  // cause (category / primary_alert_type) axes.
   condition: string;
   // Where `condition` came from this tick: 'alerts' (the severity-graded read),
   // 'schedule' (a planned "No Scheduled Service" alert), or 'unknown' (the alert
@@ -909,42 +911,52 @@ export function buildSnapshot(args: {
     if (inference !== null) args.fullInferences?.set(routeId, inference);
 
     const label = snap?.coarse_label ?? NO_ALERTS_FALLBACK;
-    // The published current state, severity-graded from the alert feed
-    // (resolveAlertCondition): the SAME rule training/review.py grades as truth.
-    // Movement and the HMM no longer decide it — a route reads disrupted/
-    // suspended only when an active non-planned alert reaches tier 2/3, a planned
-    // "No Scheduled Service" alert wins as not_scheduled, and a stale/unparsed
-    // feed abstains to 'unknown' (the only path to unknown now). The alert regime
-    // onset (condition_entered_at) is tracked per-route in index.ts and carried
-    // on the roll; honest only on the alerts arm, null on schedule/unknown.
-    const { condition, source: condition_source } = resolveAlertCondition(
+    // The published current state from the alert feed (resolveAlertCondition):
+    // the SAME rule training/review.py grades the published arm against.
+    // Movement and the HMM no longer decide it — a route reads disrupted when an
+    // active non-planned alert is Severe Delays or a plain delay type, suspended
+    // on a suspension, a planned "No Scheduled Service" alert wins as
+    // not_scheduled, and a stale/unparsed feed abstains to 'unknown' (the only
+    // path to unknown now). The alert regime onset (condition_entered_at) is
+    // tracked per-route in index.ts and carried on the roll; honest only on the
+    // alerts arm, null on schedule/unknown.
+    const {
+      condition,
+      severe_condition,
+      source: condition_source,
+    } = resolveAlertCondition(
       snap?.disruptive_types ?? [],
       schedule.isNotScheduled,
       alertsUsable,
     );
     const condition_entered_at =
       condition_source === "alerts" ? (roll?.condition_entered_at ?? null) : null;
-    // The recovery climatology serves a route whose PUBLISHED condition is
-    // disrupted/suspended with a known onset (condition_entered_at) and a
-    // primary alert type: the REMAINING duration D - t | D > t, conditioned on
-    // how long this disruption has already run. projectInference publishes it
-    // in place of the withheld fitted arms; a null here leaves recovery
-    // withheld exactly as before.
+    // The recovery climatology serves a route whose SEVERE-ONLY grade is
+    // disrupted/suspended with a known severe onset and onset primary alert
+    // type: the REMAINING duration D - t | D > t, conditioned on how long this
+    // severe incident has already run. projectInference publishes it in place
+    // of the withheld fitted arms; a null here leaves recovery withheld exactly
+    // as before.
     //
-    // Keyed on the ONSET primary alert type (roll.condition_alert_type_at_entry,
-    // captured when the condition clock last restarted), NOT snap.primary_alert_type
-    // (the current tick's primary, which drifts as alert types change mid-incident):
-    // the trainer keyed each episode's duration by its onset primary, so serve
-    // must use the same (route, alert_type) key or fit and serve disagree.
-    const conditionAlertTypeAtEntry = roll?.condition_alert_type_at_entry ?? null;
+    // Severe-only, not the published condition: the climatology is fitted on
+    // severe-truth episodes (training/recovery_baseline.py), so a route
+    // published disrupted on a plain Delays alert has no population to serve
+    // from — falling through to the system pool would quote severe-incident
+    // durations for an ordinary delay. The severe clock (severeClock) restarts
+    // on a Delays -> Severe Delays escalation where the published one does not,
+    // so elapsed time and the onset key match how the trainer cut the episode.
+    // Keyed on the ONSET primary alert type, NOT snap.primary_alert_type (the
+    // current tick's primary, which drifts as alert types change mid-incident).
+    const severe = severeClock(roll);
+    const severeEnteredAt = severe?.entered_at ?? null;
     const climatology: ClimatologyRecovery | null =
-      (condition === "disrupted" || condition === "suspended") &&
-      condition_entered_at !== null
+      (severe_condition === "disrupted" || severe_condition === "suspended") &&
+      severeEnteredAt !== null
         ? climatologyRecovery(
             args.recoveryBaseline ?? null,
             routeId,
-            conditionAlertTypeAtEntry,
-            args.generatedAt - condition_entered_at,
+            severe?.alert_type_at_entry ?? null,
+            args.generatedAt - severeEnteredAt,
           )
         : null;
     const publicInference =
@@ -1239,29 +1251,42 @@ interface MovementRegime {
 // so 'movement' is gone from this set.
 type ConditionSource = "alerts" | "schedule" | "unknown";
 
-// The published route condition, severity-graded from the alert feed. This is
-// the SAME rule training/review.py grades as truth — deriveGradedMtaState at
-// CANONICAL_SEVERITY_FLOOR (mapping.ts, parity-pinned against
-// derive_graded_mta_state): a route reads disrupted/suspended only when an
-// active non-planned alert reaches tier 2 (Severe Delays) / tier 3 (suspension),
-// so chronic minor delays and routine reroutes read normal. Precedence:
+// The published route condition from the alert feed: derivePublishedAlertState
+// (mapping.ts, parity-pinned against training/recovery_baseline.py
+// published_alert_state), the rule training/review.py grades the published arm
+// against. A route reads suspended on a suspension and disrupted on Severe
+// Delays or a plain delay alert (DELAY_ALERT_TYPES: Delays / Some Delays / Slow
+// Speeds); reroutes, skipped stops and other service changes read normal.
+// Precedence:
 //   1. A stale/unparsed alert feed abstains to 'unknown' — the deciding channel
 //      is down, and reading a route normal off no evidence is the one failure
 //      that actively misleads. This is the ONLY path to 'unknown' now.
 //   2. A planned "No Scheduled Service" alert is off-timetable, not broken, and
 //      wins as not_scheduled (the existing planned-schedule precedence).
-//   3. Otherwise the graded read stands.
+//   3. Otherwise the alert read stands.
+// `severe_condition` is the canonical severe-only grade (deriveGradedMtaState at
+// CANONICAL_SEVERITY_FLOOR) under the same precedence: never published, it is
+// what the recovery climatology's clock runs on (see alpha.severeClock).
 // `condition_entered_at` (the badge's own clock) is tracked separately as the
 // alert regime's onset — see index.ts — and is null on the schedule/unknown arms.
 export function resolveAlertCondition(
   disruptiveTypes: readonly string[],
   isNotScheduled: boolean,
   alertsUsable: boolean,
-): { condition: string; source: ConditionSource } {
-  if (!alertsUsable) return { condition: "unknown", source: "unknown" };
-  if (isNotScheduled) return { condition: "not_scheduled", source: "schedule" };
+): { condition: string; severe_condition: string; source: ConditionSource } {
+  if (!alertsUsable) {
+    return { condition: "unknown", severe_condition: "unknown", source: "unknown" };
+  }
+  if (isNotScheduled) {
+    return {
+      condition: "not_scheduled",
+      severe_condition: "not_scheduled",
+      source: "schedule",
+    };
+  }
   return {
-    condition: deriveGradedMtaState(disruptiveTypes, CANONICAL_SEVERITY_FLOOR),
+    condition: derivePublishedAlertState(disruptiveTypes),
+    severe_condition: deriveGradedMtaState(disruptiveTypes, CANONICAL_SEVERITY_FLOOR),
     source: "alerts",
   };
 }

@@ -16,7 +16,13 @@
 import { describe, expect, test } from 'vitest';
 
 import fixture from '../../tests/fixtures/parity_graded_state.json';
-import { deriveGradedMtaState, severityTier } from '../src/mapping';
+import {
+  DELAY_ALERT_TYPES,
+  PUBLISHED_RULE_VERSION,
+  deriveGradedMtaState,
+  derivePublishedAlertState,
+  severityTier,
+} from '../src/mapping';
 
 describe('severity grade parity with Python', () => {
   test('severityTier reproduces every recorded tier', () => {
@@ -28,6 +34,19 @@ describe('severity grade parity with Python', () => {
   test('deriveGradedMtaState reproduces every recorded graded state', () => {
     for (const c of fixture.graded) {
       expect(deriveGradedMtaState(c.alert_types, c.floor)).toBe(c.expected);
+    }
+  });
+});
+
+describe('published-condition rule parity with Python', () => {
+  test('the plain delay types and the rule version match', () => {
+    expect(Object.keys(DELAY_ALERT_TYPES).sort()).toEqual(fixture.delay_alert_types);
+    expect(PUBLISHED_RULE_VERSION).toBe(fixture.published_rule_version);
+  });
+
+  test('derivePublishedAlertState reproduces every recorded published state', () => {
+    for (const c of fixture.published) {
+      expect(derivePublishedAlertState(c.alert_types)).toBe(c.expected);
     }
   });
 });

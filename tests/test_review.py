@@ -6,6 +6,8 @@ tick grid so alert-clear (recovery) changepoints exist.
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import pytest
 
 from momentarily.hmm import Observation
@@ -16,6 +18,7 @@ from training.recovery_baseline import derive_graded_mta_state, mta_truth
 from training.review import (
     changepoint_alignment,
     confusion,
+    escalation_published_map,
     select_escalation_source,
 )
 
@@ -299,3 +302,45 @@ def test_confusion_skips_arm_states_outside_the_matrix():
     preds = [_pred(T0, condition="normal", published_condition="unknown")]
     published = confusion(preds, truth, arm=published_arm)
     assert sum(v for row in published.values() for v in row.values()) == 0
+
+
+def test_escalation_source_excludes_post_cutover_schedule_rows() -> None:
+    """After the cutover a route's rows are 'alerts' plus 'schedule'/'unknown';
+    none is a movement call. A source filtered only on != 'alerts' kept the
+    schedule rows, passed the usability check, and scored a not_scheduled run as
+    a movement escalation. Movement-era rows before the cutover still count."""
+    win = _window(12)
+    ticks = sorted(win)
+
+    def row(t: int, route: str, cond: str, source: str) -> PredictionRecord:
+        return replace(
+            _pred(t, route=route, published_condition=cond), condition_source=source
+        )
+
+    post = [row(t, "1", "normal", "alerts") for t in ticks]
+    post += [row(t, "W", "not_scheduled", "schedule") for t in ticks[:6]]
+    post += [row(t, "W", "unknown", "unknown") for t in ticks[6:]]
+    off = {("1", t): "normal" for t in win}
+
+    # The old filter: schedule rows survive and the archive is chosen, so W's
+    # not_scheduled run would become an escalation episode.
+    old = {
+        (p.route, p.ts): p.published_condition
+        for p in post
+        if p.published_condition is not None and p.condition_source != "alerts"
+    }
+    assert select_escalation_source(old, off, win)[1] == "published_archive"
+    assert "not_scheduled" in old.values()
+
+    assert escalation_published_map(post) == {}
+    assert select_escalation_source({}, off, win)[1] == "offline_movement_rule"
+
+    early = T0 - 5 * TICK
+    pre = [
+        row(early, "1", "disrupted", "movement"),
+        row(early, "W", "not_scheduled", "schedule"),
+    ]
+    assert escalation_published_map(pre + post) == {
+        ("1", early): "disrupted",
+        ("W", early): "not_scheduled",
+    }

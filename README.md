@@ -6,7 +6,7 @@ A normalized snapshot of NYC MTA service status, alerts, and elevator/escalator 
 
 The [homeassistant-mta-subway](https://github.com/iicky/homeassistant-mta-subway) integration is the canonical consumer; the snapshot URL is public so anyone (other HA users, custom dashboards, transit hackers) can use it.
 
-**Not affiliated with the MTA.** Built from the official MTA developer gateway at `api-endpoint.mta.info` per the MTA developer agreement.
+**Not affiliated with or endorsed by the MTA.** Built from the official MTA developer gateway at `api-endpoint.mta.info` per the MTA developer agreement. The data may not be real time and is not guaranteed to be accurate, complete or timely — see [Data notice](#data-notice).
 
 ## Snapshot URL
 
@@ -16,9 +16,23 @@ https://feed.momentarily.nyc/v1/snapshot.json
 
 Path-versioned. Breaking schema changes will publish to `/v2/`, `/v3/`, etc.
 
+## Data notice
+
+Every published object (`snapshot.json`, `trains.json`, `arrivals.json`,
+`entrances.json` and `route_shapes.json`) carries a top-level **`disclaimer`**
+string, as the [MTA data feed terms](https://www.mta.info/developers/terms-and-conditions)
+require. The text is the same in every object:
+
+> Momentarily obtains this data from MTA servers and redistributes it from its own servers. It may not be real time: it can lag the MTA's live data by more than a minute. It is not guaranteed to be accurate, complete or timely. Momentarily is not affiliated with or endorsed by the MTA.
+
+The lag is real on every feed: the snapshot is built every five minutes, and
+the 15-second trains and arrivals can fall behind when a run is late or an MTA
+feed stalls. The field is additive within `v1`: `attribution` is unchanged.
+If you show this data to people, show them this notice too.
+
 ## Trains URL
 
-Aggregated live train positions, for map overlays — published separately
+Aggregated train positions, for map overlays — published separately
 from the snapshot so lightweight consumers never pay for it:
 
 ```
@@ -105,7 +119,7 @@ simplification parameters. Versioned copies live at
 - **`system`** — top-of-dashboard rollup; one human-readable `overall_label`. `most_degraded_line` ranks lines reading disrupted/suspended by condition tier — suspended, then Severe Delays, then a plain delay alert — and only then by MTA alert `sort_order`. `by_mode.subway.severity_max` is the raw highest MTA `sort_order` among those lines; MTA sort order is a display order, not a severity scale (a Reroute, 32, sorts above Severe Delays, 30), so read the tier ranking from `most_degraded_line`, not from this number.
 - **`compat`** — legacy surfaces derived from the canonical types above. `compat.subwaynow_routes` matches homeassistant-mta-subway's pre-Momentarily `Route` shape, so existing HA installs swap `API_URL` and read it with zero code changes.
 
-Every snapshot also carries its envelope: **`generated_at`** (epoch seconds the snapshot was built), **`schema_version`** (the contract's path version, `1`), **`attribution`** (the MTA credit string), **`supported_modes`** (the transit modes this instance publishes), **`freshness`** (when each upstream source was last successfully fetched), and **`provenance`** (the git `code_sha`, `dirty` flag, and producer that built it — see the provenance discussion below).
+Every snapshot also carries its envelope: **`generated_at`** (epoch seconds the snapshot was built), **`schema_version`** (the contract's path version, `1`), **`attribution`** (the MTA credit string), **`disclaimer`** (the MTA data notice, see [Data notice](#data-notice)), **`supported_modes`** (the transit modes this instance publishes), **`freshness`** (when each upstream source was last successfully fetched), and **`provenance`** (the git `code_sha`, `dirty` flag, and producer that built it — see the provenance discussion below).
 
 Full schema in [`src/momentarily/schema.py`](src/momentarily/schema.py).
 
@@ -223,6 +237,6 @@ When a new `alert_type` is seen in production, add a mapping and ship a release.
 
 **Code:** Apache License 2.0 — see [LICENSE](LICENSE). You can fork, modify, and redistribute the publisher (commercial use included). You must preserve the [NOTICE](NOTICE) file in your distribution so credit follows the code, and you must indicate any significant modifications. Matches the license used by [home-assistant/core](https://github.com/home-assistant/core) and [iicky/homeassistant-mta-subway](https://github.com/iicky/homeassistant-mta-subway).
 
-**Data:** The snapshot content is derived from MTA-operated APIs. MTA owns the data and governs its use through the [MTA developer agreement](https://api.mta.info/#/DataFeedAgreement). MTA's terms are independent of this Apache 2.0 license — if you run any Momentarily instance, you're bound by MTA's terms (you need your own API key, your own attribution to MTA in your snapshot, etc.). See [NOTICE](NOTICE) for the full breakdown.
+**Data:** The snapshot content is derived from MTA-operated APIs. MTA owns the data and governs its use through the [MTA developer agreement](https://api.mta.info/#/DataFeedAgreement). MTA's terms are independent of this Apache 2.0 license — if you run any Momentarily instance, you're bound by MTA's terms (you need your own API key, your own attribution to MTA in your snapshot, the lag and no-accuracy notice in every object you serve, etc.). See [NOTICE](NOTICE) for the full breakdown.
 
 Momentarily is not affiliated with, endorsed by, or licensed by the MTA.

@@ -69,6 +69,7 @@ import type {
 import type { TripLite } from './gtfsrt';
 import type { TrainPosition } from './vehicles';
 import { conditionalPut } from './r2';
+import { DISCLAIMER } from '../../shared/notice';
 
 // Above this, the geometric dwell estimate is uninformative — a trained
 // self-loop ≈ 1 means the model has no evidence the regime ever ends (typical
@@ -610,6 +611,9 @@ export interface Snapshot {
   generated_at: number;
   provenance: Provenance;
   attribution: string;
+  // The MTA-terms data notice (shared/notice.ts), carried by every published
+  // v1 object: may not be real time, no accuracy guarantee, not affiliated.
+  disclaimer: string;
   supported_modes: string[];
   freshness: Freshness;
   alerts: AlertOut[];
@@ -1022,6 +1026,7 @@ export function buildSnapshot(args: {
       ...(provRef !== null ? { prov_ref: provRef } : {}),
     },
     attribution: ATTRIBUTION,
+    disclaimer: DISCLAIMER,
     supported_modes: ["subway"],
     freshness: {
       subway_alerts: args.alertsFreshness,
@@ -2166,6 +2171,7 @@ export async function publishSnapshot(
 export interface PublishedTrains {
   observed_at: number;
   provenance: Provenance;
+  disclaimer: string;
   fresh_feeds: string[];
   expected_feeds: string[];
   positions: TrainPositionOut[];
@@ -2180,6 +2186,7 @@ export function buildTrains(
   return {
     observed_at: observedAt,
     provenance: codeProvenance(),
+    disclaimer: DISCLAIMER,
     fresh_feeds: [...freshFeeds],
     expected_feeds: [...expectedFeeds],
     positions,
@@ -2236,6 +2243,7 @@ export async function publishTrains(
 export interface PublishedArrivals {
   observed_at: number;
   provenance: Provenance;
+  disclaimer: string;
   fresh_feeds: string[];
   expected_feeds: string[];
   arrivals: Arrivals;
@@ -2250,6 +2258,7 @@ export function buildArrivals(
   return {
     observed_at: observedAt,
     provenance: codeProvenance(),
+    disclaimer: DISCLAIMER,
     fresh_feeds: [...freshFeeds],
     expected_feeds: [...expectedFeeds],
     arrivals: deriveArrivals(trips, observedAt),

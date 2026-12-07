@@ -13,19 +13,19 @@ npm run dev        # http://localhost:3000
 
 ## Views
 
-**Status** (`/`) — glanceable "what's running right now". Reads the public
+**Status** (`/`) — glanceable "what's running". Reads the public
 `https://feed.momentarily.nyc/v1/snapshot.json` (no credentials), polls every
 60s. Route grid colored by line, per-line regime probabilities, recovery ETAs,
 feed freshness, accessibility rollup. Click a line for the full inference.
 
 **Lines** (`/lines`) — one page per subway line. `/lines/<route>` lists the
-line's stations in running order, each with its live service flow, ADA, and a
+line's stations in running order, each with its service flow, ADA, and a
 link to the station page. Pick a direction to walk the trip northbound or
 southbound.
 
 **Station** (`/stations/<gtfs_stop_id>`) — everything about one stop: the lines
 it serves, borough, structure, coordinates and platform labels, ADA breakdown,
-elevator/escalator outages, the live service-flow verdict, and every segment
+elevator/escalator outages, the service-flow verdict, and every segment
 that touches it.
 
 **Map** (`/map`) — where the degradation is, across the whole system. One line

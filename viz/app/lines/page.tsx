@@ -67,7 +67,7 @@ export default function LinesPage() {
 
   return (
     <div className="wrap">
-      <PageHeader subtitle="Lines the model is flagging lead the board; everything else is running normally." />
+      <PageHeader notice subtitle="Lines the model is flagging lead the board; everything else is running normally." />
       {error && <div className="error">Failed to load feed: {error}</div>}
       {!snap && !error && <div className="sub">loading…</div>}
       {snap && (

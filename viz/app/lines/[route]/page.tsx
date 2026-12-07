@@ -117,6 +117,7 @@ function LineView() {
   return (
     <div className="wrap">
       <PageHeader
+        notice
         subtitle={
           <>
             <Link href="/lines">Lines</Link> · {stops.length} stations ·{" "}

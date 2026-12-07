@@ -708,6 +708,15 @@ p a {
   margin: 0 0 12px;
   max-width: 720px;
 }
+/* The MTA-terms data notice: one muted line under the page subtitle (and in
+   the /about data section). Small on purpose; it must be present, not loud. */
+.data-notice {
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.45;
+  margin: 0 0 10px;
+  max-width: 720px;
+}
 .charts-row {
   display: flex;
   flex-wrap: wrap;

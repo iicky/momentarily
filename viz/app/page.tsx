@@ -29,7 +29,7 @@ import {
 import type { SupplyBand } from "@/lib/feed";
 import type { Snapshot, RouteStatus, Recovery, DirectionAlerts } from "@/lib/types";
 import { Gauge } from "./Gauge";
-import { bulletTextColor } from "./ui";
+import { DataNotice, bulletTextColor } from "./ui";
 import { routeMovementByDirection } from "@/lib/segments";
 import type { DirectionMovement } from "@/lib/segments";
 
@@ -89,7 +89,7 @@ export default function StatusPage() {
         <Nav />
       </div>
       <div className="sub">
-        Live NYC subway status, inferred from how trains are actually moving ·{" "}
+        NYC subway status, inferred from how trains are actually moving ·{" "}
         {snap ? (
           <>
             snapshot {fmtAgo(snap.generated_at, fetchedAt)} · refreshes every 60s
@@ -100,6 +100,7 @@ export default function StatusPage() {
           "loading…"
         )}
       </div>
+      <DataNotice />
 
       {err && <div className="error">Failed to load feed: {err}</div>}
       {degraded && (

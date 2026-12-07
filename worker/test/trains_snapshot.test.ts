@@ -11,6 +11,7 @@
 
 import { describe, expect, test } from 'vitest';
 
+import { DISCLAIMER } from '../../shared/notice';
 import { TICK_SECONDS, buildSnapshot, buildTrains, publishTrains } from '../src/snapshot';
 import type { TrainPosition } from '../src/vehicles';
 
@@ -74,6 +75,11 @@ describe('buildTrains', () => {
     expect(trains.observed_at).toBe(NOW);
     expect(trains.provenance).toEqual({ code_sha: 'unknown', dirty: null, producer: 'worker' });
     expect(trains.positions).toEqual(positions);
+  });
+
+  test('carries the MTA-terms data notice', () => {
+    const trains = buildTrains(NOW, positions, ['ace'], ['ace', 'bdfm']);
+    expect(trains.disclaimer).toBe(DISCLAIMER);
   });
 
   test('a complete feed set (fresh_feeds === expected_feeds) with zero positions is a genuine "zero trains" reading', () => {

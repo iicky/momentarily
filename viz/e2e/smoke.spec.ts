@@ -1,5 +1,6 @@
 import { test, expect } from "@playwright/test";
 import { installFeedMock } from "./mock";
+import { DISCLAIMER } from "../../shared/notice";
 
 // Screenshot + gate pass across the five views at both viewports. Each route
 // must load against the mocked feed, reach a key landmark, emit no console
@@ -145,4 +146,24 @@ test("card footers start at the content-box left and never left-clip", async ({
     return bad;
   });
   expect(offenders, JSON.stringify(offenders)).toEqual([]);
+});
+
+// The MTA data terms require the site to say its data may not be real time and
+// is not guaranteed accurate, complete or timely. The notice must render beside
+// the status board, on the map with the trains overlay on, and on /about.
+test("the MTA data notice renders on status, map and about", async ({ page }, testInfo) => {
+  test.skip(testInfo.project.name !== "desktop", "desktop only");
+  await installFeedMock(page);
+
+  await page.goto("/", { waitUntil: "networkidle" });
+  await expect(page.locator(".grid").first()).toBeVisible();
+  await expect(page.locator(".data-notice")).toHaveText(DISCLAIMER);
+
+  await page.goto("/map", { waitUntil: "networkidle" });
+  await page.getByRole("button", { name: "Trains", exact: true }).click();
+  await expect(page.locator("g.trainlayer")).toBeAttached();
+  await expect(page.locator(".data-notice")).toHaveText(DISCLAIMER);
+
+  await page.goto("/about", { waitUntil: "networkidle" });
+  await expect(page.locator(".data-notice")).toHaveText(DISCLAIMER);
 });

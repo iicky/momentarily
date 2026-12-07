@@ -10,10 +10,11 @@
 import Ajv2020 from 'ajv/dist/2020';
 import { describe, expect, test } from 'vitest';
 
+import { DISCLAIMER } from '../../shared/notice';
 import schema from '../../schema/snapshot.schema.json';
 import type { RouteRoll } from '../src/alpha';
 import type { RouteSnapshot } from '../src/derive';
-import { TICK_SECONDS, buildSnapshot } from '../src/snapshot';
+import { ATTRIBUTION, TICK_SECONDS, buildSnapshot } from '../src/snapshot';
 
 const ajv = new Ajv2020({ allErrors: true, strict: false });
 const validate = ajv.compile(schema);
@@ -71,6 +72,22 @@ describe('Worker snapshot conforms to the Pydantic-generated schema', () => {
         vehicleExpectedFeeds: [],
       }),
     );
+  });
+
+  test('carries the MTA-terms data notice beside the attribution', () => {
+    const snap = buildSnapshot({
+      generatedAt: 1_700_000_000,
+      alertsFreshness: 1_700_000_000,
+      routeSnapshots: new Map(),
+      rolls: {},
+      trainedParams: null,
+      tickSeconds: TICK_SECONDS,
+      vehicleFreshFeeds: [],
+      vehicleExpectedFeeds: [],
+    });
+    check(snap);
+    expect(snap.disclaimer).toBe(DISCLAIMER);
+    expect(snap.attribution).toBe(ATTRIBUTION);
   });
 
   test('arrivals: attached when supplied, absent as an own key when omitted', () => {

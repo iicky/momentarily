@@ -31,6 +31,12 @@ from momentarily.hmm import (
     initial_published_state,
     project_forward,
 )
+from scripts.export_entrances_schema import (
+    SCHEMA_PATH as ENTRANCES_SCHEMA_PATH,
+)
+from scripts.export_entrances_schema import (
+    render_schema as render_entrances_schema,
+)
 from scripts.export_route_shapes_schema import (
     SCHEMA_PATH as ROUTE_SHAPES_SCHEMA_PATH,
 )
@@ -71,6 +77,17 @@ def test_committed_route_shapes_schema_matches_pydantic() -> None:
     assert committed == render_route_shapes_schema(), (
         "schema/route_shapes.schema.json is stale — "
         "run `uv run python -m scripts.export_route_shapes_schema`"
+    )
+
+
+def test_committed_entrances_schema_matches_pydantic() -> None:
+    """schema/entrances.schema.json must be regenerated when the Pydantic
+    model changes. If this fails, run:
+    uv run python -m scripts.export_entrances_schema"""
+    committed = ENTRANCES_SCHEMA_PATH.read_text()
+    assert committed == render_entrances_schema(), (
+        "schema/entrances.schema.json is stale — "
+        "run `uv run python -m scripts.export_entrances_schema`"
     )
 
 

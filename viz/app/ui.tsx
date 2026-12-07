@@ -3,6 +3,7 @@
 import Link from "next/link";
 import Nav from "./Nav";
 import type { Snapshot, StationServiceFlow } from "@/lib/types";
+import { DISCLAIMER } from "../../shared/notice.ts";
 
 // Station-flow status -> the CSS state class its badge and stop node share.
 // 'flowing' reuses the .normal palette; 'quiet' gets its own muted one, so a
@@ -15,7 +16,14 @@ export const FLOW_CLASS: Record<StationServiceFlow["status"], string> = {
 };
 
 /** Shared topbar for the non-Status pages: wordmark home link + nav + subtitle. */
-export function PageHeader({ subtitle }: { subtitle?: React.ReactNode }) {
+export function PageHeader({
+  subtitle,
+  notice = false,
+}: {
+  subtitle?: React.ReactNode;
+  /** Show the data notice under the subtitle: set on every page showing live data. */
+  notice?: boolean;
+}) {
   return (
     <>
       <div className="topbar">
@@ -27,7 +35,18 @@ export function PageHeader({ subtitle }: { subtitle?: React.ReactNode }) {
         <Nav />
       </div>
       {subtitle != null && <div className="sub">{subtitle}</div>}
+      {notice && <DataNotice />}
     </>
+  );
+}
+
+/** The MTA-terms data notice, shown beside live data and on /about. The text is
+ * the one every published feed carries in its `disclaimer` field. */
+export function DataNotice() {
+  return (
+    <p className="data-notice" role="note">
+      {DISCLAIMER}
+    </p>
   );
 }
 

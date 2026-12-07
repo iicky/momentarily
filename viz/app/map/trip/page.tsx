@@ -85,7 +85,7 @@ function MapView() {
 
   return (
     <div className="wrap">
-      <PageHeader subtitle="Select a trip — a line and direction — to see its pairwise segments." />
+      <PageHeader notice subtitle="Select a trip — a line and direction — to see its pairwise segments." />
 
       <div className="line-head">
         {snap && route && <RouteBullet snap={snap} route={route} size={36} />}

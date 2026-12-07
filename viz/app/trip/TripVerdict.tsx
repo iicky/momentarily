@@ -54,7 +54,7 @@ export function TripVerdict({
       onClick={() => onPick(best.id)}
       title="Follow the recommended journey"
     >
-      <span className="verdict-tag">{singleCandidate ? "Only route" : "Best right now"}</span>
+      <span className="verdict-tag">{singleCandidate ? "Only route" : "Best route"}</span>
       <span className="verdict-line">
         {singleCandidate ? (
           <>

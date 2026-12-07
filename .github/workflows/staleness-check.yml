@@ -178,8 +178,7 @@ jobs:
             echo "::error::freshness.vehicle_feeds.stale: line group(s) [$groups] failed to round-trip across two consecutive checks — a partial trip-update outage hidden behind a fresh vehicle_positions stamp"
             exit 1
           fi
-      # v1/arrivals.json and v1/trains.json are republished every 15 s by the
-      # Worker's live publisher (a Durable Object alarm), apart from the
+      # v1/arrivals.json and v1/trains.json are published apart from the
       # snapshot, so each object's own observed_at is checked against the WALL
       # CLOCK (now - observed_at), not the snapshot's generated_at: a publisher
       # that stalls, or whose writes fail every tick, leaves its objects
@@ -187,33 +186,48 @@ jobs:
       # and nothing else in this job would catch it (the health record counts
       # the failures but is archived, not alarmed).
       #
-      # Threshold 180 s for both. Normal age is under 15 s plus one tick (ticks
-      # measured at p95 0.35 s, max 0.7 s). A lost alarm is re-armed by the next
-      # minute cron, so even that recovers in about 75 s (up to 60 s to the cron,
-      # then one 15 s tick). 180 s is 12 missed ticks and over twice that
-      # recovery bound: past it the publisher is down, not blipping. Both objects
-      # are checked before the step fails, so one run names every stale object.
-      # Runs after the snapshot checks and can exit non-zero independently; the
-      # always() save below and the failure() issue step both still fire.
+      # The threshold follows the writer the object itself names (`writer`,
+      # stamped by the Worker; absent on objects written before it, which were
+      # the live publisher's):
+      #   - live_clock (the default): both objects every 15 s. 180 s for both.
+      #     Normal age is under 15 s plus one tick (ticks measured at p95
+      #     0.35 s, max 0.7 s); a lost alarm is re-armed by the next minute
+      #     cron, so even that recovers in about 75 s. 180 s is 12 missed ticks
+      #     and over twice that recovery bound.
+      #   - minute_run (LIVE_PUBLISHER = "off"): arrivals every minute, 180 s
+      #     (three missed minutes); trains on each 5-minute tick, 420 s (the
+      #     300 s cadence plus 120 s for the boundary run to reach its publish).
+      # Both objects are checked before the step fails, a failed fetch
+      # included, so one run names every stale object. Runs after the snapshot
+      # checks and can exit non-zero independently; the always() save below and
+      # the failure() issue step both still fire.
       - name: Check live object freshness (v1/arrivals.json, v1/trains.json)
         run: |
           set -euo pipefail
           stale=0
           now=$(date +%s)
+          dir="${RUNNER_TEMP:-/tmp}"
           for name in arrivals trains; do
             # Cache-bust so no cache between here and the Worker can answer.
             url="https://feed.momentarily.nyc/v1/${name}.json?cb=${now}"
-            curl -fsS --max-time 30 -o "/tmp/${name}.json" "$url"
-            observed_at=$(jq -r '.observed_at // empty' "/tmp/${name}.json")
+            if ! curl -fsS --max-time 30 -o "${dir}/${name}.json" "$url"; then
+              echo "::error::${name}: could not fetch v1/${name}.json"
+              stale=1
+              continue
+            fi
+            observed_at=$(jq -r '.observed_at // empty' "${dir}/${name}.json")
             if [ -z "$observed_at" ]; then
               echo "::error::could not parse observed_at from ${name}"
               stale=1
               continue
             fi
+            writer=$(jq -r '.writer // "live_clock"' "${dir}/${name}.json")
+            limit=180
+            if [ "$name" = trains ] && [ "$writer" = minute_run ]; then limit=420; fi
             age=$(( now - observed_at ))
-            echo "${name} observed_at=$observed_at now=$now age=${age}s"
-            if [ "$age" -gt 180 ]; then
-              echo "::error::${name}: v1/${name}.json observed_at is ${age}s stale (threshold 180s = 12 missed 15 s ticks); the live publisher has stopped while snapshot.json may still be fresh"
+            echo "${name} observed_at=$observed_at now=$now age=${age}s writer=${writer} threshold=${limit}s"
+            if [ "$age" -gt "$limit" ]; then
+              echo "::error::${name}: v1/${name}.json observed_at is ${age}s stale (threshold ${limit}s for writer ${writer}); its publisher has stopped while snapshot.json may still be fresh"
               stale=1
             fi
           done

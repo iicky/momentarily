@@ -41,6 +41,7 @@
  */
 
 import type { LiveHealth } from './live';
+import type { LiveObjectsWriter } from './writer';
 import { createOnce } from './r2';
 import type { LastSeen } from './state';
 import type { ServiceRow } from './trip_updates';
@@ -240,8 +241,10 @@ export type WriteFailureCounts = Record<string, number>;
  * overwriting.
  *
  * `live_objects_writer` names which writer owned v1/arrivals.json and
- * v1/trains.json for the run: `live_clock` (the live publisher, the default) or
- * `minute_run` (LIVE_PUBLISHER = "off", the forward-revert path).
+ * v1/trains.json for the run, as the shared marker (writer.ts) said when the
+ * run started: `live_clock` (the live publisher, the default) or `minute_run`
+ * (LIVE_PUBLISHER = "off", the forward-revert path); null when the marker
+ * could not be read.
  *
  * `live`, present when the Worker has a live publisher binding, is that
  * object's state since the previous record (live.ts `readLiveHealth`): its
@@ -255,7 +258,7 @@ export async function archiveHealth(
   writeFailures: WriteFailureCounts,
   observedAt: number,
   runId: string,
-  liveObjectsWriter: LiveObjectsWriter,
+  liveObjectsWriter: LiveObjectsWriter | null,
   live?: LiveHealth | null,
 ): Promise<void> {
   await putRunObject(
@@ -270,9 +273,6 @@ export async function archiveHealth(
     { contentType: 'application/json' },
   );
 }
-
-/** Which writer owns v1/arrivals.json and v1/trains.json. */
-export type LiveObjectsWriter = 'live_clock' | 'minute_run';
 
 export async function archiveEneSnapshot(
   bucket: R2Bucket,

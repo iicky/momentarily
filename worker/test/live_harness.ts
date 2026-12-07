@@ -9,6 +9,7 @@
  *   state            its stored alarm and lease
  *   delete-alarm     drop its alarm
  *   set-alarm?at=T   store an alarm at epoch ms T
+ *   ensure           the cron's re-arm request, as the object receives it
  */
 
 import worker, { LiveClock } from '../src/index';
@@ -45,6 +46,8 @@ export class HarnessLiveClock extends LiveClock {
         await this.state.storage.setAlarm(at);
         return Response.json({ alarm: at });
       }
+      case '/harness/ensure':
+        return super.fetch(new Request('https://live-clock/ensure', { method: 'POST' }));
       default:
         return super.fetch(request);
     }

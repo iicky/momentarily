@@ -93,10 +93,14 @@ by the live publisher ([`live.ts`](src/live.ts)): one SQLite-backed Durable
 Object, `LiveClock`, whose alarm re-arms itself on a 15 s grid, fetches each
 GTFS-RT feed once per tick and builds both objects from one decode. A tick holds
 a lease in the object, so a slow tick is never overlapped and one that outlives
-its lease writes nothing more; each write is an etag CAS that never replaces a
+its lease writes nothing more (a lease left by a tick that died in a restart
+does not hold up the next wake); each write is an etag CAS that never replaces a
 stored `observed_at` at or after its own. The minute cron re-arms a missing or
-stale alarm. The minute run publishes neither object; it still archives the
-per-minute arrivals sample (`archive/arrivals/`) from its own decode. Both
+stale alarm. With the live publisher on, the minute run publishes neither
+object; it still archives the per-minute arrivals sample (`archive/arrivals/`)
+from its own decode. Which of the two writes them is the shared marker
+`state/live_writer.json` (see "Turning the live publisher off"), and each object
+names it: `writer` (`live_clock` or `minute_run`) and `writer_epoch`. Both
 objects are self-describing: their own `observed_at`, `provenance`, and
 `fresh_feeds`/`expected_feeds` per-feed liveness; each arrivals row is an
 absolute `eta_epoch` a consumer recomputes against. Both carry
@@ -140,6 +144,7 @@ clobber a concurrent writer; the rest are single-writer-per-tick plain puts.
 | `state/station_wait.json` | [`state.ts`](src/state.ts) `writeStationWait` (folded by [`crowding.ts`](src/crowding.ts)) | every minute |
 | `state/headway.json` | [`state.ts`](src/state.ts) `writeHeadway` (folded by [`headway.ts`](src/headway.ts)) | every minute |
 | `state/stations.json` | [`stations_static.ts`](src/stations_static.ts) `writeStationsCache` | daily |
+| `state/live_writer.json` | [`writer.ts`](src/writer.ts) `takeWriter` (the cron's control step; etag CAS) | only when `LIVE_PUBLISHER` changes |
 
 The remaining `state/` objects — `params.json` and `params/v<trained_at>.json`,
 `prov/v<trained_at>.json`, `segment_params.json`, `segment_dwell.json`,
@@ -278,22 +283,37 @@ it is deployed, `wrangler rollback` to a version before it is refused. If the
    `LiveClock` binding and migration `v2` in place.
 2. Deploy: `bun run deploy`.
 3. Verify, within two minutes:
-   - `curl -s https://feed.momentarily.nyc/v1/arrivals.json | jq .observed_at`
-     advances once a minute (not every 15 s); `v1/trains.json` advances on
+   - `curl -s https://feed.momentarily.nyc/v1/arrivals.json | jq '.observed_at, .writer'`
+     shows `"minute_run"` and an `observed_at` that advances once a minute
+     (not every 15 s); `v1/trains.json` names `"minute_run"` and advances on
      each 5-minute tick.
    - The newest `archive/health/` record says
      `"live_objects_writer": "minute_run"`, and its `live` block shows
      `ticks: 0` from the second record on.
-   - `wrangler tail` shows `live: LIVE_PUBLISHER is off; alarm deleted` at most
-     once, and no `live: tick` lines after it.
+   - `wrangler tail` shows `writer: live objects handed to minute_run` once,
+     then `live: the minute run holds the writer marker; alarm deleted` at
+     most once, and no `live: tick` lines after it.
 
-Off, the cron does not call `LiveClock`, its next wake deletes its alarm and
-writes nothing, and the minute run publishes `v1/arrivals.json` every minute
-and `v1/trains.json` on each 5-minute tick, as before `LiveClock`, with the same
-`observed_at` CAS on both writes. To turn it back on, set `"on"` and deploy: the
-first cron after the deploy re-arms the alarm to fire at once, the minute run
-stops publishing, and the same checks should show `live_clock` and
-`observed_at` advancing every 15 s. One deployment reads one value, so exactly
-one writer publishes the two objects; after a flip either way the new writer's
-first write lands within a minute (trains, when the minute run is the writer,
-on its next 5-minute tick).
+To turn it back on, set `"on"` and deploy; the same checks should show
+`live_clock` and `observed_at` advancing every 15 s.
+
+**How the switch takes effect.** `LIVE_PUBLISHER` does not stop anything by
+itself. Cloudflare defers a Durable Object's code update by up to 300 s after a
+deploy, so an active `LiveClock` (and the watchdog `MinuteClock`, which can run
+the minute body) may keep its old code and old `env` for that long. Wrangler
+4.90.1, the version this repo pins, has no setting or flag for an immediate
+Durable Object update. So the decision is a shared marker, `state/live_writer.json`
+([`writer.ts`](src/writer.ts)), and only the cron changes it: a Cron Trigger
+always runs the new code and `env`. Every minute the cron, before anything
+else, compares `LIVE_PUBLISHER` with the marker. On a flip it hands the two
+objects over (an etag CAS that bumps the marker's `epoch`) and rewrites both
+objects for the new writer, then runs the minute and asks `LiveClock` to follow
+the marker: re-arm its alarm (due at once) when it is the writer, delete it
+when it is not. `LiveClock`, of any version, reads the marker before each wake
+and stops when the minute run is named; the minute body, from the cron or the
+watchdog, publishes only when it is named. Every publish checks the marker
+again between a `head` and a put conditional on that head's etag, and the
+handover rewrite moves the etag, so a publish that passed its check just
+before a handover cannot land after it. After a flip either way, the new
+writer takes over in the first cron minute after the deploy, and the old one
+writes nothing once that minute's control step has run.

@@ -320,6 +320,13 @@ def bound_after(observed: Iterable[Instant], by: Instant) -> Instant | None:
     return max((t for t in observed if t < by), default=None)
 
 
+def passing_order(bound: EventBound) -> int:
+    """Twice the midpoint of ``(after, by]``, the order of passings at a stop
+    (§4: by the middle of their bounds), in integers. A left-censored bound
+    (``after`` null) sorts at ``by``, its latest possible instant."""
+    return (bound.by if bound.after is None else bound.after) + bound.by
+
+
 class DurationBound(Model):
     """Interval-censored duration in seconds; consumers fit distributions
     across events, never per-event midpoints. Nothing in layer 3 is
@@ -920,9 +927,25 @@ class Headway(Model):
                     "headway_leader",
                     "an unknown leader has null leader fields and no upper bound",
                 )
+            if self.headway.lo != 0 or self.spans_no_service:
+                raise _fail(
+                    "headway_leader",
+                    "an unknown leader bounds nothing: lo is 0 and no closure is known",
+                )
         elif any(v is None for v in leader):
             raise _fail("headway_leader", "a known leader has every leader field")
         elif self.leader_passing is not None:
+            if (self.leader_run_id, self.leader_seq) == (
+                self.follower_run_id,
+                self.follower_seq,
+            ):
+                raise _fail("headway_leader", "a passing never leads itself")
+            if passing_order(self.leader_passing) > passing_order(
+                self.follower_passing
+            ):
+                raise _fail(
+                    "headway_bound", "the leader's midpoint follows the follower's"
+                )
             _check_between(
                 self.headway,
                 self.leader_passing,

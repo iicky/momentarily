@@ -2,9 +2,10 @@
 
 Status: decided on 2026-10-21 (§9). Slice 1, the match index, slice 2, the
 contracts, slice 3, coverage with the event file writer, slice 4, runs,
-pattern fitting, trip matching and supply, and slice 5's minimal part, stop
-events with arrival bounds and "next"-family departures, are built (§10,
-"As built (slice 1)" to "As built (slice 5)"); nothing else is. The build
+pattern fitting, trip matching and supply, slice 5's minimal part, stop
+events with arrival bounds and "next"-family departures, and slice 6's
+minimal part, pattern-scope service headways and open gaps, are built (§10,
+"As built (slice 1)" to "As built (slice 6)"); nothing else is. The build
 plan (§10) now follows the minimal-detector path (§10, owner decision
 2026-11-16). Deferred items are listed under Deferred and in that paragraph.
 
@@ -1482,13 +1483,13 @@ reads. Nothing below is deleted from the plan; what waits is marked.
    passage events (`reported_not_stopped`, `inferred_passage`),
    `plan_dropped`, the `reported` widening tests beyond arrivals, and the
    §3.5 holdout gate beyond arrival containment.
-3. **Slice 6, the pattern-scope service series**: `Headway` at
-   `scope = "pattern"`, `evidence = "service"`, both ambiguity series, and
-   `OpenState` open headways with `current_gap` across outages and
-   `scheduled_no_observation` from the match index's schedule. **Waits:**
-   route scope, the physical level, open runs, the D−1 checkpoint carry-in
-   (a gap across midnight longer than 2 h gives `leader_unknown`), and
-   `spans_no_service` beyond the first train after a closure.
+3. **Slice 6, the pattern-scope service series** (built, "As built (slice
+   6)"): `Headway` at `scope = "pattern"`, `evidence = "service"`, both
+   ambiguity series, and `OpenState` open headways with `current_gap` across
+   outages and `scheduled_no_observation` from the match index's schedule.
+   **Waits:** route scope, the physical level, open runs, the D−1 checkpoint
+   carry-in (a gap across midnight longer than 2 h gives `leader_unknown`),
+   and `spans_no_service` beyond the first train after a closure.
 4. **Minimal layer 4**: a normal headway per (pattern, stop, day type, time
    band), fitted interval-censored from the service series, beside the
    scheduled headway.
@@ -3320,6 +3321,277 @@ states hold.
    - **midnight and DST**: a headway whose leader is on D−1 is filed under
      D with `leader_service_date = D−1`, also across 2026-11-01;
    - `OpenState` at the end of the replay fixture equals the last passings.
+
+#### As built (slice 6)
+
+Only the minimal-detector part (item 3 of the minimal-detector path) is
+built: `Headway` at `scope = "pattern"`, `evidence = "service"`, both
+ambiguity series, and `OpenState` open headways. The module is
+`momentarily.model.events.headways`. Files go through the slice-3 writer
+(`files.resolve_write`, which now files `headway` by the follower's service
+date and `open_state` by the service day whose clocks they are) with
+`builder_version` `HEADWAY_VERSION = 1`. No field, key, JSON Schema, TS or
+parquet layout changed.
+
+- **Command.** `python -m momentarily.model.events headways --root <events
+  store> --network <layer-1 dir> --out <dir> --service-date D [--lineage
+  raw|legacy] [--build-id ID] [--partial] [--overwrite] [--report PATH]`.
+  It reads the stored StopEvent and TripMatch files of D − 1, D and D + 1
+  and the coverage files of the UTC days of D's window, not layer 2. D's own
+  files are always required; under `--partial` a missing D − 1 or D + 1
+  file or coverage file is listed in `inputs_left_out` (its seconds count as
+  uncovered), as is a missing D − 1 or D + 1 match index. The schedule
+  comes from match indexes of D − 1, D and D + 1 built in memory. Both
+  files are written together or not at all. A weekday raw day takes 11–17
+  s; the 10-22 headway file is 5.9 MB, its open-state file 38 kB.
+- **Passings.** A service StopEvent timed by the bound `EVIDENCE_BASIS`
+  names: the departure of a `stopped` event, the arrival of a
+  `reported_planned` one. Left out: events flagged `held_old_timestamp`,
+  events of `stale_only` runs (slice 5 emits none), a `stopped` event whose
+  departure is `Unknown` (the run's last block), and `off_pattern` runs
+  (route scope waits). A run counts toward its fixed pattern
+  (`scheduled_trip`, `unique_fit`), an `ambiguous` run toward each of its
+  `compatible_pattern_ids` in `with_ambiguous` only, at the stops the
+  pattern holds. Series are keyed by (stop, pattern, ambiguity set,
+  family), so a cross-feed leader (raw `ace` publishes some F trips) is
+  always of the follower's family.
+- **Order.** Passings sort by twice the midpoint of their bound
+  (`contracts.passing_order`: `after + by`, a left-censored bound at `by +
+  by`), then `by`, run id and seq. Each consecutive pair of a series is a
+  Headway owned by the follower's service date. Leaders are passings of D −
+  1, D and D + 1 whose bound closes inside D's window (D 00:00 local − 2 h
+  to D + 1 08:00). A follower with none gets `leader_unknown`, `lo = 0` and
+  no upper bound (the D − 1 checkpoint carry-in waits). D + 1 trains can
+  pass a stop ahead of late D ones: without them, 52 headways on 10-22 took
+  an earlier leader, 44 of them 30 minutes or more off and not marked (7-S
+  at 709S: `lo` 19,360 s against a true gap of 396 s; found by the
+  independent review). So D is final once D + 1's files are.
+- **Validator (review finding O-14).** `Headway` now rejects a passing that
+  leads itself (the same run and seq, `headway_leader`), a leader whose
+  midpoint follows the follower's (`headway_bound`), and an unknown leader
+  with `lo > 0` or `spans_no_service` (`headway_leader`). Only validation
+  changed.
+- **Uncovered seconds.** A headway's `uncovered_s` counts the seconds of
+  `(leader.after, follower.by]` that are uncovered on either end's feed
+  (slice 5's rule: neither `covered` nor `suspect_stale`, `Unknown` and
+  seconds no interval holds included), and never less than its two bounds
+  hold there by their own figures (§3.2; the bounds were measured on the
+  stop-event build's in-memory coverage). This answers review finding
+  R2-C-02 for this slice: the union over both feeds.
+- **Schedule, closures and spells.** The scheduled passings of a (pattern,
+  stop) are the match index's arrivals of D − 1, D and D + 1, merged. A
+  scheduled gap longer than `CLOSURE_S = 3600` is a closure (on 10-22,
+  2,347 of 232,646 scheduled gaps exceed it; on 10-24 every gap above 30
+  minutes exceeds 3 hours, 958 of 166,687). Between closures a spell is in
+  force from its first to its last scheduled passing. A closure's midpoint
+  splits it: a passing before it belongs to the spell before (a late
+  train), one at or after it to the next (an early train). A headway whose
+  leader and follower lie on the two sides of a closure midpoint has
+  `spans_no_service`; that is the first train after a closure, and the rule
+  beyond it waits. **Deviation:** a "next"-family pattern's two terminals
+  keep no clock (`Schedule.clocked`; their headways, when observed, are
+  still built). A `stopped` passing is timed by its departure, and a train
+  ending its trip at the last stop has none. At the first stop trains are
+  mostly not in the feed before they leave: on 10-22, 202 of 234 1-S runs
+  first appear at 103S with no vehicle row before it, and passings over
+  scheduled passings are 39% at "next" origins against 82% at interior
+  stops (independent review). Either clock read `scheduled_no_observation`
+  all day. On 11-01 the whole-day `certain` episodes with good coverage
+  were 204 with neither rule, 161 with the last-stop rule and 128 with
+  both.
+- **Open gaps.** `open_states(…, as_of)` gives, for each (stop, pattern)
+  whose spell is in force and each ambiguity series, the last passing seen
+  by `as_of` (`by <= as_of`) since the spell's closure midpoint
+  (`open_headway`, `since` = its `by`), else `scheduled_no_observation` with
+  `since` = the later of the spell's first scheduled passing and the start
+  of the input. `uncovered_until` is the end of the last uncovered stretch
+  of the route's feed after the last passing's `after` (after `since` with
+  none), `as_of` while still uncovered; `current_gap` follows §4 exactly.
+  The flags `possibly_stale` and `ambiguous_patterns_only` are not set:
+  their predicates are not stated yet (review finding O-33).
+- **The open-state file** of D holds the clocks at D + 1's window start
+  (D 22:00 local, `checkpoint_as_of`; 22:00 EST on 11-01). D − 1's and D's
+  files hold every passing up to that instant, and D + 1's runs start
+  there, so the file is final when D's is. It is the instant the checkpoint
+  carry-in will read. The window-end tail of §6 (D + 1 08:00) is not
+  written: it needs D + 1's passings.
+
+**Results** (raw 10-22 Thu, 10-24 Sat, 11-01 Sun with the fall-back; legacy
+09-15 Tue). 11-01 is built with `--partial`: 11-02 has no match index (the
+day map has no entry), so its files are left out. 09-15 is `--partial` too:
+its trace ends at 20:00 local and no 09-16 files exist. Counts are
+`certain` / `with_ambiguous`:
+
+| | 10-22 | 10-24 | 11-01 | 09-15 (legacy) |
+|---|---|---|---|---|
+| Headways, "last" | 103,479 / 108,329 | 63,211 / 67,152 | 68,309 / 69,005 | 93,364 / 100,588 |
+| Headways, "next" | 78,576 / 79,504 | 50,810 / 61,191 | 51,163 / 52,359 | 66,636 / 68,102 |
+| Known bounds (`certain`), "last" | 94.05% | 94.99% | 95.61% | 94.04% |
+| Known bounds (`certain`), "next" | 97.84% | 99.68% | 99.70% | 97.62% |
+| Bound width `hi − lo` p10 / p50 / p90 / p99, "last" | 116 / 121 / 181 / 540 | 116 / 120 / 174 / 720 | 119 / 120 / 122 / 543 | 120 / 120 / 120 / 420 |
+| Same, "next" | 112 / 120 / 155 / 267 | 113 / 120 / 139 / 193 | 119 / 120 / 121 / 166 | 120 / 120 / 120 / 180 |
+| `leader_unknown` (both sets) | 8,119 | 1,349 | 1,157 | 7,327 |
+| `spans_no_service` (both sets) | 5,752 | 3,334 | 5,889 | 4,111 |
+
+- The unknown bounds are `leader_unknown` and, on the "last" family only,
+  a left-censored leader (a run's `first_of_run` arrival): 3,844 on 10-22.
+  "Next" passings are departures, never left-censored. On 10-22, 5,589 of
+  the 8,119 unknown leaders follow between 05:00 and 09:00 local: the first
+  trains of patterns with no passing since 22:00 the evening before
+  (rush-hour variants).
+- **Observed against scheduled**, per (pattern, stop, time band) with at
+  least 3 `certain` headways that are known and not `spans_no_service`:
+  the median of the headway bounds' midpoints over the median scheduled gap
+  of D's own trips in the band. Bands: 00–06, 06–10, 10–15, 15–20, 20–24
+  local. A midpoint is used for this comparison only; layer 4 fits
+  interval-censored. p10 / p50 / p90 of the cell ratios:
+
+  | | 10-22 | 10-24 | 11-01 | 09-15 |
+  |---|---|---|---|---|
+  | All cells | 0.90 / 1.05 / 1.33 (n 9,045) | 0.93 / 1.04 / 1.50 (6,120) | 0.94 / 1.05 / 1.35 (6,561) | 0.88 / 1.00 / 1.28 (7,284) |
+  | "last" | 0.89 / 1.03 / 1.29 | 0.92 / 1.00 / 1.25 | 0.92 / 1.01 / 1.21 | 0.88 / 1.00 / 1.21 |
+  | "next" | 0.91 / 1.07 / 1.40 | 0.97 / 1.17 / 1.67 | 0.95 / 1.10 / 1.50 | 0.88 / 1.06 / 1.33 |
+  | Per headway | 0.53 / 1.05 / 2.03 | 0.63 / 1.08 / 2.06 | 0.65 / 1.05 / 2.00 | 0.53 / 1.00 / 1.95 |
+
+  `with_ambiguous` cells give the same medians (1.05, 1.04, 1.05, 1.00).
+  Scheduled over observed headways per cell, median: 1.17, 1.13, 1.09 and
+  1.13, so a cell holds 9–15% fewer observed headways than scheduled ones.
+- **Finding: the "next" series runs long.** Its cell medians sit 6–17%
+  above schedule; "last" sits at 0–3%. Traced on 10-22 by the independent
+  review: 6,939 of 74,783 "next" headways (9.3%; "last" 6.7%) lie near
+  twice the scheduled gap. In their span, a train of the same pattern was
+  at the stop but never STOPPED_AT (named as the next stop for 1–4 polls,
+  then past it: a dwell under the 60 s poll) for 43.9%; it passed without
+  being named for 4.8%; it was left out for another reason for 0.8%;
+  another pattern of the route stopped there for 18.6%; a train was near
+  but not at the stop for 2.2%; and no train was within 3 stops for 29.6%
+  (of 339 with a scheduled train between, 265 never appear as vehicles).
+  Net, about 4.6% of all "next" headways are doubled by the service
+  evidence rule. Not tuned away: it is what the `stopped` evidence shows,
+  and layer 4's normal must learn it.
+- **Finding: the tail is mostly evidence-rule artifacts on the "next"
+  family** (10-22, traced train by train by the independent review;
+  `certain`, known, not `spans_no_service`, with a schedule cell).
+  - Closed "next" headways 3 or more times the schedule: 3,349 (4.5%).
+    79.5% are artifacts: 1–5 trains of the same pattern were at or through
+    the stop but never entered the series (68.0% named as the next stop
+    and then past it, 10.5% passed unnamed, 0.7% ambiguous, 0.3%
+    `held_old_timestamp` or an `Unknown` departure). With the dropped
+    trains put back, 71.2% have every sub-gap below 3 times the schedule.
+    The rest are real: another pattern served the stop 15.0%, no train
+    seen 4.0%, a bypass (6 or more trains) 1.3%, an outage 0.3%.
+  - "Last": 2,433, of which 26.1% are artifacts (unnamed passage 16.6%,
+    ambiguous 9.3%).
+  - Open clocks crossing 3 times the schedule: "next" 74.3% of 2,714
+    crossings were already false when they crossed (227 of 614 clock
+    hours); "last" 19.2% of 2,600 (102 of 907 hours).
+  - Against the cell median instead of the schedule, the artifact share
+    is 77.9% at 3 times (n 2,015), 74% at 4, 64% at 5 and 35% at 8. Two or
+    more consecutive dropped trains make up 46% of the 3-times cases,
+    consistent with independent per-cell drop rates (median 19%). 10-24:
+    80.6% at 3 times.
+  - Time spent above 3 times the schedule: "next" 5.8%, "last" 6.6%.
+  - These shares were **upper bounds**: the trace proved missing
+    observations, not that the dropped trains stopped. The independent
+    review then validated them on 10-22 ("next" family):
+    - **Named-then-past trains** in spans 3 or more times the cell normal
+      (n 2,466): run time across the stop says stopped for 76.4%, skipped
+      7.0%, unknown 16.7%. Trains seen STOPPED_AT give the same false skip
+      rate (8.8%). The median delta is −6 s, against −52 s expected for a
+      skip (calibrated on 22 express/local pairs, IQR 46–62 s). Their own
+      trip updates list the stop through the pass for 99.7% (seen-stopped
+      reference 99.2%); none removed it early, none marked it SKIPPED.
+    - **Unnamed passages** (n 590): about 10% are real skips (16.6% skip
+      by timing, 11.5% stop dropped early from the trip update).
+    - **Artifact share as a range**, 3 or more times the normal: at least
+      58% (stop by timing and listed in the trip update; 52% fully
+      explained), at most 73% not contradicted (66%). 5 or more times:
+      47% (40%) to 61% (53%). The earlier 77.9% and 64% were the
+      all-dropped upper bound.
+    - **The six-train escalation is not supported.** Of 34 spans with 6
+      or more dropped trains, 19 are a real bypass, each with 31 or more
+      trains (410–414N, 214–220S), 94–100% skipping by timing or removed
+      from the trip update. The other 15 (6–11 trains) are stopping
+      trains. A bypass is to be detected from trip-update removal or
+      SKIPPED before the pass, not from a count.
+
+  **No threshold makes the "next"-family service series safe for a gap
+  detector on its own.** Layer 5 needs passage evidence as a hold signal
+  (a train of the pattern seen at or through the stop since the last
+  service passing), never as a service-gap reset; §4 is unchanged.
+- **Finding: "next"-family origins are rarely observed.** Of the patterns
+  with 10 or more trips, 22 of 45 "next" first stops have any headway on
+  10-22 and 11 of 28 on 11-01; "last" first stops 69 of 69 and 49 of 50.
+  The trains are not in the feed there (above), so these stops keep no
+  clock.
+- **Frozen reports and stale runs.** No headway end, leader or follower, is
+  an event flagged `held_old_timestamp` (185, 131, 634 and 21 such events in
+  the files read) or of a `stale_only` run (79, 27, 42, 14): 0 on all four
+  days.
+- **Across outages.** `uncovered_s > 0` marks a record whose span holds an
+  uncovered second: 118,838 of 369,888 on 10-22 (about 15% of its seconds
+  are `no_invocation`, mostly the 70–120 s `late` stretches of
+  `COVERAGE_VERSION` 2, and the 02:00–04:00Z outage of 10-23), 64,780
+  (10-24), 170 (11-01) and 7,320 (09-15). With 120 s or more: 85,052,
+  35,559, 170 and 7,320. A layer-4 normal may suit a 120 s threshold better
+  than leaving out every marked record. At the end of every uncovered
+  stretch of 120 s or more, the clocks of the affected feeds carry
+  `uncovered_since`: 194,404 of 195,182 (10-22, 564 feed-stretch ends),
+  55,991 of 56,178 (10-24), 260 of 260 (11-01), 4,486 of 4,506 (09-15). The
+  others hold a left-censored passing first seen at that instant (`hi`
+  null, nothing to mark). No clock is closed or restarted by an outage.
+- **`scheduled_no_observation`.** In the open-state file (D 22:00 local):
+  17 / 14 (10-22), 112 / 99 (10-24), 49 / 48 (11-01), 290 / 255 (09-15,
+  whose trace ends at 20:00 local). Over the day, episodes (a spell of D
+  whose first scheduled passing comes before any passing; `certain`):
+  3,960, 1,930, 2,306 and 4,349; longer than 15 minutes 989, 670, 752 and
+  1,669; a whole spell with no passing 41, 216, 130 and 1,299, of which
+  with good coverage throughout 7, 18, 128 and 48. Five long episodes with
+  good coverage, checked against the layer-2 vehicle rows of the stretch
+  (measured before the origin rule; the 1-N case at 142N is an origin and
+  now keeps no clock, but its missing headways show the same absence):
+
+  | Day, pattern at stop, local | Scheduled passings | Rows at the stop | What the rows show |
+  |---|---|---|---|
+  | 10-22, Z-S at G05S, 07:20–08:11 | 5 | 2 (one E, one J) | no Z row; Z rows at G06S and J12S (30): Z trains appear after their origin |
+  | 10-22, E-S `0ae566d93008` at F03S, 07:13–08:13 | 3 | 15, all F | no E row; E rows at F06S and G08S (140) |
+  | 10-24, 4-S `b9396bff2a6b` at 236S, 21:41–22:53 | 6 | 25 (2, 3, 4) | 7 rows of 4 trains of another pattern (`ae83bcda4029`, unique fit): the stop had 4 trains, this pattern none |
+  | 11-01, C-S `0516dc359c28` at A25S, 07:53–22:30 | 72 | 394 (E, A) | no C row; C rows at A24S and A22S (343) |
+  | 11-01, 1-N `da68f049b4b4` at 142N, all day | 150 | 0 | no row at all; 1 trains at 139N and 138N (421) |
+
+  In each, the schedule had service, coverage was good, and no train of
+  the pattern was seen at the stop [inference: planned work on 10-24 and
+  11-01; the alerts were not checked].
+- **Prefix replay** (`tests/test_headways.py`, the recorded hour, 11
+  prefixes, runs, matches, events and coverage rebuilt live at each). A
+  headway is settled when its ends are closed events and the follower
+  passed 180 s or more before the prefix end. With each run's final pattern
+  attribution and fit, every settled headway at every prefix equals the
+  full build's. With the live ones, 21,633 agree and 283 differ: 19 where
+  a run flips from `ambiguous` to `unique_fit` and 264 where a run's
+  compatible set shrinks as it grows. Each open clock at one prefix
+  continues at the next: the same last passing with `hi` grown by the
+  elapsed time, or a passing at or after it, or the same
+  `scheduled_no_observation` since (1,144 clocks).
+- **Rebuild.** On the mirror, 10-22 (raw) rebuilds to the same bytes in a
+  second directory (headway `8099b09d…`, open state `9b8cbe78…`); a rerun
+  reports `unchanged` for both. Every record validates on read.
+- **Tests** (`tests/test_headways.py`): P–A–P and P–Q–P at one stop in both
+  ambiguity series; frozen reports, stale runs and `Unknown` departures
+  never pass; a revisit gives its own follower key; the validator rejects a
+  self-leading record, inverted midpoints and an unknown leader with `lo >
+  0` or `spans_no_service`; an outage between two passings counts its
+  seconds; endpoint propagation `[40, 99]`; a 10-minute outage after the
+  last passing and one overlapping its bound (`lo = 40`); the first train
+  after a closure (`spans_no_service`), a fresh spell and an absent pattern
+  (`scheduled_no_observation` from the first scheduled passing); a D + 1
+  train leading a late D one; "next"-family terminals keeping no clock;
+  both series diverging on a pattern flip; the 2026-11-01 repeated hour (an
+  hour, not zero) and the 2027-03-14 spring forward (leader on 03-13, filed
+  under 03-14) through runs, matching and stop events; the open-state
+  instant on DST dates; prefix replay with final and with live
+  attributions; and the CLI rebuild, whose files validate and never use a
+  `held_old_timestamp` end.
 7. **Nightly wiring and legacy backfill** (after the layer-2 derive, per
    service day, layer 2's report and overwrite rule; writes the checkpoint
    `OpenState` at the next day's replay start). Acceptance: all trace days
@@ -3369,10 +3641,11 @@ the generated contracts until they are taken up again.
 - How fast live pattern ambiguity resolves as a run accumulates stops.
   The 137 ambiguous live runs were counted over each run's whole observed
   life, not at each instant.
-- The service and physical headway series and the pattern scope were
-  specified, not measured. Whether the "last" family's reported stop is
-  always a stop with doors open (and never an express passing a local
-  stop) is not checked.
+- The route scope and the physical headway level were specified, not
+  measured; the pattern-scope service series is measured in "As built
+  (slice 6)". Whether the "last" family's reported stop is always a stop
+  with doors open (and never an express passing a local stop) is not
+  checked.
 - Supply and coverage on weekends, holidays and planned-work days. Both
   measured days are weekdays. The rider-truth audit's single-route G and L
   collapses could not be replayed: only three trace days are mirrored

@@ -32,10 +32,18 @@
  * Keeping it armed. The alarm re-arms itself first thing on every wake. Every
  * cron minute also asks the object to re-arm (`ensureLiveClock`) when its alarm
  * is missing or more than `STALE_ALARM_MS` overdue (a first deploy, a lost
- * alarm, or local workerd keeping a stored alarm across a restart without
- * firing it), so a lost alarm costs at most a minute of live updates. The
- * alarm catches every error, so Cloudflare's alarm retries never run a tick
- * twice.
+ * alarm, a switch back on, or local workerd keeping a stored alarm across a
+ * restart without firing it). It re-arms for now, not the next grid instant,
+ * so a lost alarm costs at most a minute of live updates. The alarm catches
+ * every error, so Cloudflare's alarm retries never run a tick twice.
+ *
+ * The switch. `LIVE_PUBLISHER = "off"` (wrangler.toml [vars]) is the
+ * forward-revert path: a Worker rollback cannot cross the migration that
+ * created this class, so turning the fast path off is a deploy. Off, the cron
+ * does not call the object, a wake deletes the alarm and publishes nothing, and
+ * the minute run (index.ts) publishes both objects again as it did before this
+ * object existed. One deployment reads one value, so exactly one of the two
+ * writes them.
  */
 
 import { z } from 'zod';
@@ -255,6 +263,10 @@ export class LiveClock implements DurableObject {
   async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
     if (request.method === 'POST' && url.pathname === '/ensure') {
+      if (!livePublisherOn(this.env)) {
+        await this.standDown();
+        return Response.json({ rearmed: false });
+      }
       return Response.json({ rearmed: await this.rearmIfLost() });
     }
     if (request.method === 'POST' && url.pathname === '/report') {
@@ -264,6 +276,14 @@ export class LiveClock implements DurableObject {
   }
 
   async alarm(): Promise<void> {
+    if (!livePublisherOn(this.env)) {
+      try {
+        await this.standDown();
+      } catch (err) {
+        console.error('live: switched off, but deleting the alarm failed:', err);
+      }
+      return;
+    }
     try {
       // First, so nothing below can end the loop.
       await this.state.storage.setAlarm(nextTickAt(this.now()));
@@ -369,9 +389,16 @@ export class LiveClock implements DurableObject {
     const now = this.now();
     const at = await this.state.storage.getAlarm();
     if (at !== null && at >= now - STALE_ALARM_MS) return false;
-    await this.state.storage.setAlarm(nextTickAt(now));
-    console.log(`live: alarm ${at === null ? 'missing' : `stale (${at})`}; re-armed`);
+    await this.state.storage.setAlarm(now);
+    console.log(`live: alarm ${at === null ? 'missing' : `stale (${at})`}; re-armed to fire now`);
     return true;
+  }
+
+  /** Switched off: delete the alarm, so nothing wakes the object again. */
+  private async standDown(): Promise<void> {
+    if ((await this.state.storage.getAlarm()) === null) return;
+    await this.state.storage.deleteAlarm();
+    console.log('live: LIVE_PUBLISHER is off; alarm deleted, the minute run publishes');
   }
 }
 
@@ -398,12 +425,17 @@ async function callLiveClock(ns: DurableObjectNamespace, path: string): Promise<
  */
 export async function ensureLiveClock(env: Env): Promise<void> {
   const ns = env.LIVE_CLOCK;
-  if (ns === undefined) return;
+  if (ns === undefined || !livePublisherOn(env)) return;
   try {
     await callLiveClock(ns, '/ensure');
   } catch (err) {
     console.warn('live: re-arm check failed; the next cron retries:', err);
   }
+}
+
+/** Whether the live publisher writes the live objects: unless `LIVE_PUBLISHER` is "off". */
+export function livePublisherOn(env: Pick<Env, 'LIVE_PUBLISHER'>): boolean {
+  return env.LIVE_PUBLISHER !== 'off';
 }
 
 /**

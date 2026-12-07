@@ -266,3 +266,34 @@ tracked by the offline drift job
 predictions stream the Worker writes — a rising rate is the signal that MTA added
 a value that needs a row here. When that happens, add the mapping in both
 `mapping.ts` and `mapping.py`, extend the table above, and ship a release.
+
+## Turning the live publisher off
+
+`wrangler.toml` migration `v2` created the `LiveClock` Durable Object class. A
+Worker rollback cannot cross a Durable Object class lifecycle change, so once
+it is deployed, `wrangler rollback` to a version before it is refused. If the
+15 s publisher misbehaves, deploy forward with it switched off instead:
+
+1. In `wrangler.toml`, set `LIVE_PUBLISHER = "off"` under `[vars]`. Leave the
+   `LiveClock` binding and migration `v2` in place.
+2. Deploy: `bun run deploy`.
+3. Verify, within two minutes:
+   - `curl -s https://feed.momentarily.nyc/v1/arrivals.json | jq .observed_at`
+     advances once a minute (not every 15 s); `v1/trains.json` advances on
+     each 5-minute tick.
+   - The newest `archive/health/` record says
+     `"live_objects_writer": "minute_run"`, and its `live` block shows
+     `ticks: 0` from the second record on.
+   - `wrangler tail` shows `live: LIVE_PUBLISHER is off; alarm deleted` at most
+     once, and no `live: tick` lines after it.
+
+Off, the cron does not call `LiveClock`, its next wake deletes its alarm and
+writes nothing, and the minute run publishes `v1/arrivals.json` every minute
+and `v1/trains.json` on each 5-minute tick, as before `LiveClock`, with the same
+`observed_at` CAS on both writes. To turn it back on, set `"on"` and deploy: the
+first cron after the deploy re-arms the alarm to fire at once, the minute run
+stops publishing, and the same checks should show `live_clock` and
+`observed_at` advancing every 15 s. One deployment reads one value, so exactly
+one writer publishes the two objects; after a flip either way the new writer's
+first write lands within a minute (trains, when the minute run is the writer,
+on its next 5-minute tick).
